@@ -171,15 +171,20 @@ def main() -> None:
     B, T = 1, 4
     scores = torch.zeros(B, T)
     teids = torch.tensor([[0, 0, 1, 1]])
-    gt_e = torch.tensor([[0, 1]])
-    # 第 0 步要选的 GT 三元组属于实体 1
+    # 第 0 步要选的 GT 三元组属于实体 1（位置 2）
     gt_t = torch.tensor([[2]])
     planner._triple_entity_ids = teids
+    # 实体分支只选出实体 1 -> 只有实体 1 的三元组（含 GT 目标）可选
     out_scores = planner._apply_entity_constraint(
-        scores, gt_e, 0, torch.zeros(B, T, dtype=torch.bool), gt_t
+        scores, torch.tensor([[1]]), gt_t, 0
     )
     ok = check("实体1的三元组保留", bool((out_scores[0, 2:] == 0).all()))
     ok &= check("实体0的三元组被屏蔽", bool(torch.isinf(out_scores[0, :2]).all()))
+    # 实体分支一个都没选 -> 不施加约束（全池可选）
+    out2 = planner._apply_entity_constraint(
+        scores, torch.tensor([[-1]]), gt_t, 0
+    )
+    ok &= check("无选中实体时退回全池", bool(torch.isfinite(out2).all()))
     all_ok &= ok
 
     # ---------------- 7. GT 分组对齐 ----------------

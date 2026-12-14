@@ -232,16 +232,15 @@ class LocalGlobalEncoder(nn.Module):
         global_ = self.global_encoder(h0, mask=global_mask, src_key_padding_mask=key_padding_mask)
 
         if self.fusion_mode == "cascade":
+            # 级联：第 i 层把上一层的输出再与 G 融合 (H_i = fuse(H_{i-1}, G))
             h = local
             for i in range(self.n_fusion):
-                # 第 i 层把上一层的输出再与 G 融合
                 h = self.fusions[i](h, global_)
             return self.dropout(h)
 
-        # parallel：N 个独立融合头串联
-        h = local
-        for i in range(self.n_fusion):
-            h = self.fusions[i](h, global_)
+        # parallel：每层都在原始 (L, G) 上独立门控，输出取平均
+        fused = [self.fusions[i](local, global_) for i in range(self.n_fusion)]
+        h = torch.stack(fused, dim=0).mean(dim=0)
         return self.dropout(h)
 
 

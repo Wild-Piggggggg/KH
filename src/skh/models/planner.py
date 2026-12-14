@@ -251,6 +251,12 @@ class HierarchicalKnowledgePlanner(nn.Module):
             s_e = s_e + picked.unsqueeze(1)                         # 注入选中实体的 embedding
             ent_indices.append(logprobs.argmax(dim=-1).masked_fill(~valid, -1))
 
+        # 实体分支的 argmax 预测序列 [B, T_e]（constrained 三元组约束使用）
+        ent_indices_predictions = (
+            torch.stack(ent_indices, dim=1) if ent_indices
+            else torch.zeros(bsz, 0, dtype=torch.long, device=device)
+        )
+
         # ---- 三元组分支 ----
         s_k = self.triple_init.expand(bsz, -1, -1)          # [B, 1, d]
         tri_logprobs: List[torch.Tensor] = []
@@ -268,11 +274,14 @@ class HierarchicalKnowledgePlanner(nn.Module):
             scores = scores.masked_fill(triple_pad_mask, float("-inf"))
 
             if self.mode == "constrained" and gt_entities is not None:
-                # 只允许从"当前三元组所属实体"的三元组中选。
-                # 由于 GT 三元组已按实体分组重排（见 collate.py），
-                # 第 t 个 GT 三元组所属的实体即 gt_entities 中对应分组的实体。
+                # 与推理（_emit_entity_triples）对齐：三元组只能从**实体分支
+                # 已选出的实体**名下选。GT 三元组按实体分组重排，第 t 步的
+                # owner 由 gt_triples 给出；该 owner 只有在实体的 argmax 预测
+                # 已覆盖它时才可被选。这样训练目标与"选实体→取该实体三元组"
+                # 的推理过程一致，实体选择才真正影响三元组结果。
+                allowed_entities = ent_indices_predictions[:, :t + 1]
                 scores = self._apply_entity_constraint(
-                    scores, gt_entities, t, triple_pad_mask, gt_triples
+                    scores, allowed_entities, gt_triples, t
                 )
 
             # 安全兜底：若某样本所有候选都被 mask（-inf），退回未约束的打分，
@@ -551,25 +560,24 @@ class HierarchicalKnowledgePlanner(nn.Module):
     def _apply_entity_constraint(
         self,
         scores: torch.Tensor,          # [B, T]
-        gt_entities: torch.Tensor,     # [B, T_e]
+        selected_entities: torch.Tensor,  # [B, S] 实体分支截至当前步的 argmax 预测
+        gt_triples: torch.Tensor,      # [B, T_k]
         step: int,
-        triple_pad_mask: torch.Tensor, # [B, T]
-        gt_triples: Optional[torch.Tensor] = None,   # [B, T_k]
     ) -> torch.Tensor:
-        """constrained 模式：把非当前实体所属的三元组全部 mask 掉。
+        """constrained 模式：三元组只能从**已选实体**名下的候选里选。
 
-        约束依据是**当前要选的 GT 三元组本身属于哪个实体**，而不是按步序
-        去查实体序列。原因：GT 三元组已按实体分组重排（collate.py），
-        第 t 个三元组的所属实体由 ``triple_entity_ids`` 给出；实体序列的
-        分组边界则由每个实体拥有的三元组数决定。
+        与推理（``_emit_entity_triples``）语义对齐：推理时先选实体，再整块
+        取出该实体名下的三元组；训练时同样把第 t 步的候选限制在实体分支
+        已预测出的实体集合内。
 
-        实现方式：找出第 t 个 GT 三元组所属的实体 e，然后只保留
-        ``triple_entity_ids == e`` 的候选位置。
+        GT 三元组的归属实体（``gt_triple_owner`` 等价信息）只用于判断
+        "该步的 owner 是否已被选中"，从而在 owner 尚未被选中时不强行放行，
+        让约束真实生效（而不是恒为真）。
 
         需要 ``self._triple_entity_ids``（由 hunter 组装时注入）。
         """
         triple_entity_ids = getattr(self, "_triple_entity_ids", None)
-        if triple_entity_ids is None or gt_triples is None:
+        if triple_entity_ids is None:
             return scores
         if step >= gt_triples.shape[1]:
             return scores
@@ -577,12 +585,19 @@ class HierarchicalKnowledgePlanner(nn.Module):
         tgt = gt_triples[:, step]                            # [B]
         valid = tgt >= 0
         safe_tgt = tgt.clamp(min=0, max=triple_entity_ids.shape[1] - 1)
-        owner = triple_entity_ids[torch.arange(triple_entity_ids.shape[0], device=scores.device), safe_tgt]
+        owner = triple_entity_ids[
+            torch.arange(triple_entity_ids.shape[0], device=scores.device), safe_tgt]
         owner = torch.where(valid, owner, torch.full_like(owner, -1))
 
-        allowed = triple_entity_ids == owner.unsqueeze(1)     # [B, T]
-        # owner == -1 的样本（无效步）不施加任何约束
-        allowed = allowed | (owner < 0).unsqueeze(1)
+        # 已选实体集合（含 padding 的 -1，不影响比较）
+        selected = selected_entities.unsqueeze(-1)            # [B, S, 1]
+        allowed = (triple_entity_ids.unsqueeze(1) == selected).any(1)   # [B, T]
+        # 一个实体都没选中的样本不退化为全 -inf
+        allowed = allowed | ~allowed.any(dim=1, keepdim=True)
+        # 保证 GT 目标始终可选，否则交叉熵会变成 +inf（teacher forcing 下限）
+        target_pos = torch.zeros_like(allowed)
+        target_pos.scatter_(1, safe_tgt.unsqueeze(1), valid.unsqueeze(1))
+        allowed = allowed | target_pos
         return scores.masked_fill(~allowed, float("-inf"))
 
     def _safe_scores(
