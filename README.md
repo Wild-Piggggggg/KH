@@ -29,42 +29,33 @@ Structured Knowledge Hunter 采用"宏观到微观"的两层指针网络结构�
 ```
 KH/
 ├── configs/
-│   ├── rotowire_main.yaml        # 训练配置（唯一数据集，默认）
-│   ├── rotowire_pretrained.yaml  # 预训练语义初始化（扩展实验）
-│   ├── rotowire_rebuilt.yaml     # 重建实验基准配置（n_fusion=2）
-│   ├── rotowire_eq11_review.yaml # Eq.11 复核消融基准配置
-│   └── ablation_v3_baseline/     # v3 七组基线（run_ablation_v3_pretrained.py 读取）
+│   ├── main/                   # 论文主实验配置（rotowire_main.yaml）
+│   ├── ablation/v3/            # v3 七组消融（A1–A7）
+│   ├── embedding/              # 预训练初始化 / PCA / raw 维度扩展
+│   └── legacy/                 # 历史配置（仅供参考）
 ├── scripts/
-│   ├── build_src_from_raw.py    # 从原始 RotoWire 构建 src/tgt
-│   ├── split_valid.py           # 划分 train/val/test
-│   ├── train.py                 # 训练 + 评测主入口
-│   ├── run_ablation.py          # 消融实验（Table V / VI / P）
-│   ├── eval_final.py            # 解码超参细搜 + 测试集最终评测
-│   ├── tune_decode.py           # 验证集上网格搜索解码超参
-│   ├── diag_decode_budget.py    # 解码策略诊断对比
-│   ├── precompute_pretrained_vectors.py  # 离线预计算预训练语义向量
-│   ├── test_model.py            # 单元自检（29 项）
-│   ├── test_pretrained_vectors.py # 预训练初始化自检
-│   ├── test_ablation_configs.py  # 消融行可比性检查
-│   ├── verify_alignment.py     # 数据对齐校验
-│   └── validate_generator.py    # 生成结果校验
+│   ├── train.py                # 唯一训练 + 评测入口
+│   ├── run/                    # 消融运行器
+│   ├── eval/                   # 解码调参、最终评测、诊断
+│   ├── data/                   # 数据构建、划分、对齐校验
+│   ├── embedding/              # 预训练向量预计算、对比、配对校验
+│   ├── report/                 # 结果汇总脚本
+│   ├── watch/                  # 训练进度监控
+│   ├── demo_two_paths.py       # 两阶段流水线演示
+│   └── tests/                  # 自检 / 回归（test_*.py）
+├── docs/
+│   ├── EXPERIMENT_CONVENTIONS.md  # 实验命名与目录规范（必读）
+│   ├── reproduction/           # 复现过程记录（PLAN / ABLATION / DECODE_FIX 等）
+│   └── pretrained-embedding/   # 预训练初始化设计与结果
 ├── src/skh/
-│   ├── data/                    # 数据 schema / collate / RotoWire 加载
-│   ├── models/
-│   │   ├── embeddings.py        # 数值三元组嵌入
-│   │   ├── pretrained_vectors.py # 预训练语义向量（表面形式 + PCA 投影）
-│   │   ├── encoder.py           # Local-Global Encoder + Attention Fusion
-│   │   ├── planner.py           # 分层知识规划器（实体/三元组指针）
-│   │   └── hunter.py            # Structured Knowledge Hunter 主体
-│   ├── losses.py                # 多任务损失
-│   └── metrics/
-│       └── content_selection.py # CS / Entity / Hierarchy 指标
-├── DECODE_FIX.md                # 解码逻辑修复记录
-├── PRETRAINED_EMB.md            # 预训练语义初始化（设计决策与踩坑记录）
-├── PRETRAINED_EMB_V3.md         # v3 消融 + 预训练初始化（配对实验设计）
-├── QWEN3_A7_RESULT.md           # Qwen3-Embedding A7 完整实验结果（2026-12-04）
-└── PLAN.md                      # 实现计划
+│   ├── data/                   # 数据 schema / collate / RotoWire 加载
+│   ├── models/                 # embeddings / encoder / planner / hunter / pretrained_vectors
+│   ├── losses.py               # 多任务损失
+│   └── metrics/                # CS / Entity / Hierarchy 指标
+└── results/                    # 训练输出（不提交）
 ```
+
+> 目录与命名约定见 [`docs/EXPERIMENT_CONVENTIONS.md`](docs/EXPERIMENT_CONVENTIONS.md)。
 
 ## 环境准备
 
@@ -113,7 +104,7 @@ data/rebuild_rotowire_fg_ablation_all_present/
 > （冒烟子集），均已删除。保留的实验视图是**自足**的：加载、训练、评估
 > 都不依赖已删除的目录。
 >
-> `scripts/prepare_rebuilt_ablation.py` 保留了视图的生成逻辑与审计方法，
+> `scripts/data/prepare_rebuilt_ablation.py` 保留了视图的生成逻辑与审计方法，
 > 但其默认源目录已不存在，无法直接运行——留作方法学溯源。
 
 > **旧的小数据集**（把官方 valid 重划分成 train/val/test，900/112/113，
@@ -128,7 +119,7 @@ data/rebuild_rotowire_fg_ablation_all_present/
 ## 训练
 
 ```bash
-python scripts/train.py --config configs/rotowire_main.yaml
+python scripts/train.py --config configs/main/rotowire_main.yaml
 ```
 
 训练过程中会在 `results/<output_dir>/` 下产出：
@@ -144,18 +135,18 @@ python scripts/train.py --config configs/rotowire_main.yaml
 
 ```bash
 # 1) 验证集上网格搜索
-python scripts/tune_decode.py --split val
+python scripts/eval/tune_decode.py --split val
 
 # 2) 细搜 + 测试集最终评测
-python scripts/eval_final.py --ckpt results/ablation_v3_20261125/plus_matching/checkpoints/best.pt
+python scripts/eval/eval_final.py --ckpt results/ablation_v3_20261125/plus_matching/checkpoints/best.pt
 ```
 
 ## 自检
 
 ```bash
-python scripts/test_model.py
-python scripts/test_pretrained_vectors.py
-python scripts/test_ablation_configs.py
+python scripts/tests/test_model.py
+python scripts/tests/test_pretrained_vectors.py
+python scripts/tests/test_ablation_configs.py
 ```
 
 覆盖 mask 结构、Attention Fusion 数值、encoder 数值稳定性（NaN）、
@@ -173,29 +164,29 @@ python scripts/test_ablation_configs.py
 ## 可选：预训练语义初始化
 
 论文 §IV-A 明确 embedding "from randomly initialized states"，默认配置
-（`configs/rotowire_main.yaml`）严格遵循这一点。
+（`configs/main/rotowire_main.yaml`）严格遵循这一点。
 
 作为**扩展实验**，可以用预训练语言模型编码词表，作为 embedding 表的
 **初值**（表本身仍然参与训练，模型结构与运行时开销均不变）：
 
 ```bash
 # 1) 离线预计算并缓存（可选，train.py 会在缓存缺失时自动重建）
-python scripts/precompute_pretrained_vectors.py \
+python scripts/embedding/precompute_pretrained_vectors.py \
     --model sentence-transformers/all-mpnet-base-v2
 
 # 2) 训练
-python scripts/train.py --config configs/rotowire_pretrained.yaml
+python scripts/train.py --config configs/legacy/rotowire_pretrained.yaml
 ```
 
 也可以换用 **Qwen3-Embedding-0.6B**（decoder-only，1024 维）：
 
 ```bash
 # 模型已拉取到本地 /home/pengzegao/models/Qwen3-Embedding-0.6B
-python scripts/precompute_pretrained_vectors.py \
+python scripts/embedding/precompute_pretrained_vectors.py \
     --model /home/pengzegao/models/Qwen3-Embedding-0.6B \
     --dtype bfloat16
 
-python scripts/train.py --config configs/rotowire_qwen3_pretrained.yaml
+python scripts/train.py --config configs/legacy/rotowire_qwen3_pretrained.yaml
 ```
 
 机制与关键约束：
@@ -218,7 +209,7 @@ python scripts/train.py --config configs/rotowire_qwen3_pretrained.yaml
 逐项相同，唯一差异是初值来源）。
 
 ```bash
-python scripts/run_ablation.py --table P --gpus 0
+python scripts/run/run_ablation.py --table P --gpus 0
 ```
 
 实测结果（`results/ablation_pretrained_20261202/`，30 epochs，seed=42）：

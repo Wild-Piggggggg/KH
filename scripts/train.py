@@ -15,7 +15,7 @@
 
 用法::
 
-    python scripts/train.py --config configs/rotowire_main.yaml
+    python scripts/train.py --config configs/main/rotowire_main.yaml
     python scripts/train.py --epochs 30 --d-model 600
 """
 
