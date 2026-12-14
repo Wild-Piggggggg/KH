@@ -122,7 +122,9 @@ constrained 模式下三元组分支每步只允许从"当前实体"的三元组
 | 修复 1 后 | beam=5 | 66.84 | 27.47 | 38.93 |
 | 修复 2+3+4 后 | beam=5, max_ent=8, tpe=5 | **63.54** | **55.98** | **59.52** |
 
-最终测试集结果（`results/run_main/tables/final_eval.json`）：
+最终测试集结果（`results/_archive/run_main/tables/final_eval.json`；`results/run_main/`
+已归档至 `results/_archive/run_main/`，其 checkpoint 属旧的小数据集，
+默认评测路径现指向 `results/ablation_v3_20261125/plus_matching/`）：
 
 ```
 TEST: CS P=63.54  R=55.98  F1=59.52

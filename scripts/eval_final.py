@@ -7,7 +7,7 @@
 
 用法::
 
-    python scripts/eval_final.py --ckpt results/run_main/checkpoints/best.pt
+    python scripts/eval_final.py --ckpt results/ablation_v3_20261125/plus_matching/checkpoints/best.pt
     python scripts/eval_final.py --with-baseline
 """
 
@@ -53,6 +53,7 @@ def build_model(ckpt_path: str, vocab_size: int, device):
         fusion_mode=cfg.get("fusion_mode", "parallel"),
         planner_mode=cfg.get("planner_mode", "constrained"),
         n_value_buckets=cfg.get("n_value_buckets", 32),
+        max_steps=cfg.get("max_steps", 128),
     ).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
@@ -83,10 +84,10 @@ def evaluate(model, loader, device, beam_size, max_entities, triples_per_entity)
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="results/run_main/checkpoints/best.pt")
-    ap.add_argument("--data-root", default="data/local")
+    ap.add_argument("--ckpt", default="results/ablation_v3_20261125/plus_matching/checkpoints/best.pt")
+    ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present")
     ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--out", default="results/run_main/tables/final_eval.json")
+    ap.add_argument("--out", default="results/ablation_v3_20261125/plus_matching/tables/final_eval.json")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

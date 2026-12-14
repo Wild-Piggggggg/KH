@@ -108,7 +108,7 @@ def main() -> None:
 
     # ---------------- 4. 端到端 ----------------
     print("\n== 4. 端到端前向 / 解码 ==")
-    samples = load_split("data/local", "train", limit=8)
+    samples = load_split("data/rebuild_rotowire_fg_ablation_all_present", "train", limit=8)
     vocab = build_vocab(samples)
     print(f"  词表大小: {len(vocab)}")
     bounds = {"min": 0.0, "max": 100.0}

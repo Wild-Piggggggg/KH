@@ -1,0 +1,56 @@
+# RotoWire-FG：预训练语义初始化（可选旁路实验）
+#
+# 与 configs/rotowire_main.yaml 的唯一差异是启用 pretrained_emb。
+# 模型结构、训练超参、解码预算、随机种子完全一致，因此两者的差值
+# 就是"预训练语义初始化"这一个变量的效应。
+#
+# 机制：预训练模型离线编码词表 -> 分通道 PCA 投影到 d_model -> 覆盖
+# embedding 表对应行作为**初值**。表本身仍然参与训练，运行时开销为零。
+# 数值型属性值不参与预训练初始化（继续走分桶通道）。
+#
+# 注意：论文 §IV-A 明确 embedding "from randomly initialized states"，
+# 所以本配置**不是论文条件的复现**，而是扩展实验。原 baseline 行保留。
+
+data_root: data/rebuild_rotowire_fg_ablation_all_present
+train_split: train
+val_split: valid
+test_split: test
+
+d_model: 600
+n_layers: 2
+n_heads: 2
+dropout: 0.2
+n_fusion: 1
+entity_aware: true
+fusion_mode: parallel
+planner_mode: constrained
+max_steps: 128
+
+epochs: 30
+batch_size: 8
+lr: 1.0e-4
+weight_decay: 0.01
+grad_clip: 1.0
+beam_size: 5
+warmup_steps: 200
+seed: 42
+
+w_triple: 1.0
+w_entity: 1.0
+w_matching: 1.0
+
+output_dir: results/run_pretrained
+n_value_buckets: 32
+eval_every: 1
+
+# ---- 预训练语义初始化 ----
+pretrained_emb: true
+pretrained_model: sentence-transformers/all-mpnet-base-v2
+pretrained_pooling: mean
+pretrained_whiten_alpha: 0.0   # 0 = 不白化（保留 PCA 方差结构与语义关系；白化会破坏语义）
+# 缓存路径默认 data/rebuild_rotowire_fg_ablation_all_present/pretrained/all-mpnet-base-v2_d600.npz
+# 可用 scripts/precompute_pretrained_vectors.py 离线预生成
+
+# ---- 解码期超参（与 baseline 保持一致，不重新搜索）----
+max_entities: 8
+triples_per_entity: 5

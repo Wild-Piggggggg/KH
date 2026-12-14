@@ -125,18 +125,19 @@ def entity_hierarchy_accuracy(
     """层级一致性：预测三元组所属实体是否落在预测实体集合内。
 
     这是 Eq.14 匹配损失在推理期的"硬"版本——匹配损失用的是顺序对齐，
-    这里用的是集合包含，语义更宽松，可作为补充诊断指标。
+    这里比较三元组映射出的实体集合与预测实体集合，语义更宽松。
+    recall 的分母是预测实体集合大小，衡量预测实体被三元组覆盖的比例。
     """
     tp = n_pred = n_gt = 0
     for pt, pe, gt, ge, teids in zip(
         pred_triples, pred_entities, gt_triples, gt_entities, triple_entity_ids
     ):
         # 预测三元组映射到实体
-        mapped = {teids[i] for i in pt if i < len(teids)}
+        mapped = {teids[i] for i in pt if 0 <= i < len(teids) and teids[i] >= 0}
         correct = mapped & pe
         tp += len(correct)
         n_pred += len(mapped)
-        n_gt += len(ge)
+        n_gt += len(pe)
     return prf_from_counts(tp, n_pred, n_gt)
 
 

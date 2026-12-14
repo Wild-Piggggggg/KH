@@ -41,7 +41,7 @@ def masked_cross_entropy(
     """
     picked = logprobs.gather(2, targets.clamp(min=0).unsqueeze(-1)).squeeze(-1)  # [B, T]
     valid = targets >= 0
-    picked = picked * valid.float()
+    picked = picked.masked_fill(~valid, 0.0)
 
     n_valid = valid.sum(dim=1).clamp(min=1).float()           # [B]
     per_sample = -picked.sum(dim=1) / n_valid                 # [B]
@@ -160,6 +160,43 @@ def matching_loss(
     return per_sample.mean()
 
 
+def differentiable_matching_loss(
+    triple_logprobs: torch.Tensor,
+    entity_logprobs: torch.Tensor,
+    triple_entity_ids: torch.Tensor,
+    num_entities: torch.Tensor,
+    gt_triple_owner: torch.Tensor,
+    gt_entities: torch.Tensor,
+    gt_triples: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped, differentiable relaxation of Eq.14.
+
+    Replace discrete predicted entity IDs with their expectations under each
+    pointer distribution. Align each triple step to its owner's GT entity step,
+    then average squared differences / p_b**2 over valid triple steps and batch.
+    GT specifies alignment only; both compared values come from predictions.
+    Under hard entity constraints the triple expectation is constant within an
+    owner block, so this term primarily trains the entity pointer. This is an
+    implementation choice: the paper does not specify a gradient estimator for
+    discrete map/argmax. The old integer-index term had no gradient at all.
+    """
+    probs_k = triple_logprobs.exp()
+    probs_e = entity_logprobs.exp()
+    owners = triple_entity_ids.clamp(min=0).to(probs_k.dtype)
+    expected_k = (probs_k * owners.unsqueeze(1)).sum(-1)
+    entity_ids = torch.arange(probs_e.shape[-1], device=probs_e.device,
+                              dtype=probs_e.dtype)
+    expected_e = (probs_e * entity_ids).sum(-1)
+    same_owner = (gt_triple_owner.unsqueeze(-1) == gt_entities.unsqueeze(1))
+    same_owner = same_owner & (gt_entities.unsqueeze(1) >= 0)
+    owner_position = same_owner.long().argmax(-1)
+    aligned_e = expected_e.gather(1, owner_position)
+    valid = (gt_triples >= 0) & (gt_triple_owner >= 0) & same_owner.any(-1)
+    squared = (expected_k - aligned_e).square().masked_fill(~valid, 0.0)
+    per_sample = squared.sum(-1) / valid.sum(-1).clamp(min=1)
+    return (per_sample / num_entities.clamp(min=1).to(probs_k.dtype).square()).mean()
+
+
 class MultiTaskLoss(nn.Module):
     """§IV-D 多任务损失。
 
@@ -208,7 +245,10 @@ class MultiTaskLoss(nn.Module):
         if entity_logprobs is not None and gt_entities is not None:
             l_e = masked_cross_entropy(entity_logprobs, gt_entities)
             parts["L_e"] = l_e.detach()
-            _acc(self.w_entity * l_e)
+            # A disabled auxiliary objective must not create zero gradients
+            # on scorer parameters (AdamW would then apply weight decay).
+            if self.w_entity != 0.0:
+                _acc(self.w_entity * l_e)
         else:
             parts["L_e"] = torch.zeros(())
 
@@ -220,11 +260,19 @@ class MultiTaskLoss(nn.Module):
             and triple_entity_ids is not None
             and num_entities is not None
         ):
-            l_m = matching_loss(
-                triple_indices, entity_indices, triple_entity_ids, num_entities,
-                gt_triple_owner=gt_triple_owner,
-                gt_entities=gt_entities,
-            )
+            if (triple_logprobs is not None and entity_logprobs is not None
+                    and gt_triple_owner is not None and gt_entities is not None
+                    and gt_triples is not None):
+                l_m = differentiable_matching_loss(
+                    triple_logprobs, entity_logprobs, triple_entity_ids,
+                    num_entities, gt_triple_owner, gt_entities, gt_triples,
+                )
+            else:
+                # Integer-only fallback is a diagnostic, not a trainable loss.
+                l_m = matching_loss(
+                    triple_indices, entity_indices, triple_entity_ids, num_entities,
+                    gt_triple_owner=gt_triple_owner, gt_entities=gt_entities,
+                )
             parts["L_m"] = l_m.detach()
             _acc(self.w_matching * l_m)
         else:

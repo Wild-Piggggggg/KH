@@ -36,8 +36,8 @@ from train import CollateDataset
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="results/run_main/checkpoints/best.pt")
-    ap.add_argument("--data-root", default="data/local")
+    ap.add_argument("--ckpt", default="results/ablation_v3_20261125/plus_matching/checkpoints/best.pt")
+    ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present")
     ap.add_argument("--split", default="val")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--full", action="store_true", help="更细的网格")

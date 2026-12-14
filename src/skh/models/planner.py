@@ -112,8 +112,8 @@ class HierarchicalKnowledgePlanner(nn.Module):
         entity_stop_threshold: Optional[float] = None,
     ) -> None:
         super().__init__()
-        if mode not in ("constrained", "unconstrained"):
-            raise ValueError(f"mode 必须是 constrained 或 unconstrained，收到 {mode}")
+        if mode not in ("constrained", "unconstrained", "triple_only", "eq11_global", "entity_state_only", "entity_joint"):
+            raise ValueError(f"mode 必须是 constrained、unconstrained、triple_only 、eq11_global、entity_state_only 或 entity_joint，收到 {mode}")
 
         self.d_model = d_model
         self.mode = mode
@@ -210,6 +210,18 @@ class HierarchicalKnowledgePlanner(nn.Module):
         bsz = h.shape[0]
         device = h.device
 
+        if self.mode == "triple_only":
+            return self.forward_triple_only(h, hol_positions, entity_pad_mask,
+                                            triple_pad_mask, gt_triples)
+
+        if self.mode in ("entity_state_only", "entity_joint"):
+            return self.forward_entity_latent(h, hol_positions, entity_pad_mask,
+                                              triple_pad_mask, gt_entities, gt_triples)
+
+        if self.mode == "eq11_global":
+            return self.forward_eq11_global(h, hol_positions, entity_pad_mask,
+                                            triple_pad_mask, gt_entities, gt_triples)
+
         entity_repr, entity_pad = self.build_entity_pool(h, hol_positions, entity_pad_mask)
 
         # ---- 实体分支 ----
@@ -237,7 +249,7 @@ class HierarchicalKnowledgePlanner(nn.Module):
                 s_e, entity_repr, memory_key_padding_mask=entity_pad
             )
             s_e = s_e + picked.unsqueeze(1)                         # 注入选中实体的 embedding
-            ent_indices.append(safe_tgt)
+            ent_indices.append(logprobs.argmax(dim=-1).masked_fill(~valid, -1))
 
         # ---- 三元组分支 ----
         s_k = self.triple_init.expand(bsz, -1, -1)          # [B, 1, d]
@@ -278,7 +290,7 @@ class HierarchicalKnowledgePlanner(nn.Module):
 
             s_k = self.triple_decoder(s_k, h, memory_key_padding_mask=triple_pad_mask)
             s_k = s_k + picked.unsqueeze(1)
-            tri_indices.append(safe_tgt)
+            tri_indices.append(logprobs.argmax(dim=-1).masked_fill(~valid, -1))
 
         return PlannerOutput(
             entity_logprobs=torch.stack(ent_logprobs, dim=1) if ent_logprobs else None,
@@ -286,6 +298,255 @@ class HierarchicalKnowledgePlanner(nn.Module):
             entity_indices=torch.stack(ent_indices, dim=1) if ent_indices else None,
             triple_indices=torch.stack(tri_indices, dim=1) if tri_indices else None,
         )
+
+    @staticmethod
+    def triple_candidate_mask(triple_pad_mask, hol_positions, entity_pad_mask):
+        """All actual triples are candidates; [HOL] markers are encoder inputs only."""
+        mask = triple_pad_mask.clone()
+        b = torch.arange(mask.shape[0], device=mask.device).unsqueeze(1)
+        valid = ~entity_pad_mask
+        mask[b.expand_as(hol_positions)[valid], hol_positions[valid]] = True
+        return mask
+
+    def forward_triple_only(self, h, hol_positions, entity_pad_mask,
+                            triple_pad_mask, gt_triples):
+        """Pure triple pointer: no entity pool, predictions, state or owner constraint.
+
+        Entity-aware encoder masks remain enabled when requested. Entity GT
+        is never read here. Teacher forcing updates only the triple decoder.
+        """
+        return self._forward_global_triples(h, hol_positions, entity_pad_mask,
+                                            triple_pad_mask, gt_triples)
+
+    def _forward_global_triples(self, h, hol_positions, entity_pad_mask,
+                                triple_pad_mask, gt_triples, entity_state=None):
+        """Shared global pointer; optional Eq.11 state is added before EVERY score.
+
+        No entity-owner filtering. HOL and padding are excluded as pointer
+        targets, but HOL remains part of decoder memory, as in triple_only.
+        """
+        candidate_mask = self.triple_candidate_mask(
+            triple_pad_mask, hol_positions, entity_pad_mask)
+        bsz = h.shape[0]
+        s_k = self.triple_init.expand(bsz, -1, -1)
+        probabilities, predictions = [], []
+        for t in range(gt_triples.shape[1] if gt_triples is not None else 0):
+            if entity_state is not None:
+                s_k = s_k + self.entity_to_triple(entity_state)
+            scores = self.triple_scorer(h, s_k[:, 0]).masked_fill(candidate_mask, -float("inf"))
+            lp = torch.log_softmax(scores, dim=-1)
+            probabilities.append(lp)
+            target = gt_triples[:, t]
+            valid = target >= 0
+            picked = h[torch.arange(bsz, device=h.device), target.clamp(min=0)]
+            picked = picked * valid.unsqueeze(-1)
+            s_k = self.triple_decoder(s_k, h, memory_key_padding_mask=triple_pad_mask)
+            s_k = s_k + picked.unsqueeze(1)
+            predictions.append(lp.argmax(-1).masked_fill(~valid, -1))
+        return PlannerOutput(
+            triple_logprobs=torch.stack(probabilities, 1) if probabilities else None,
+            triple_indices=torch.stack(predictions, 1) if predictions else None,
+        )
+
+    @torch.no_grad()
+    def decode_triple_only(self, h, hol_positions, entity_pad_mask,
+                           triple_pad_mask, beam_size=1, max_steps=None):
+        """Global autoregressive pointer beam, without replacement or entity routing.
+
+        There is no EOS label in this project's data. Use an explicit total
+        triple budget, independent of max_entities/triples_per_entity. Empty
+        candidate suffixes are filled with -1. beam_size=1 is greedy decoding.
+        """
+        return self._decode_global_triples(h, hol_positions, entity_pad_mask,
+                                           triple_pad_mask, beam_size, max_steps)
+
+    @torch.no_grad()
+    def _decode_global_triples(self, h, hol_positions, entity_pad_mask,
+                               triple_pad_mask, beam_size=1, max_steps=None,
+                               entity_state=None):
+        """Shared greedy/beam implementation; same Eq.11 coupling as training."""
+        bsz, width, dim = h.shape
+        candidate_mask = self.triple_candidate_mask(
+            triple_pad_mask, hol_positions, entity_pad_mask)
+        counts = (~candidate_mask).sum(-1)
+        if bool((counts == 0).any()):
+            raise ValueError("triple_only requires at least one actual triple per sample")
+        steps = min(self.max_steps if max_steps is None else max_steps, int(counts.max()))
+        if steps < 1:
+            return torch.empty(bsz, 0, dtype=torch.long, device=h.device)
+        beam = min(int(beam_size), int(counts.max()))
+        if beam < 1:
+            raise ValueError("beam_size must be positive")
+        memory = h[:, None].expand(bsz, beam, width, dim).reshape(bsz * beam, width, dim)
+        memory_pad = triple_pad_mask[:, None].expand(bsz, beam, width).reshape(bsz * beam, width)
+        states = self.triple_init.expand(bsz, beam, 1, dim).clone()
+        projected_entity = None
+        if entity_state is not None:
+            projected_entity = self.entity_to_triple(entity_state)[:, None]
+        cumulative = h.new_full((bsz, beam), -float("inf"))
+        cumulative[:, 0] = 0
+        taken = candidate_mask[:, None].expand(bsz, beam, width).clone()
+        sequences = torch.empty(bsz, beam, 0, dtype=torch.long, device=h.device)
+        batch_index = torch.arange(bsz, device=h.device)[:, None]
+        for step in range(steps):
+            if projected_entity is not None:
+                states = states + projected_entity
+            flat_states = states.reshape(bsz * beam, 1, dim)
+            logits = self.triple_scorer(memory, flat_states[:, 0]).reshape(bsz, beam, width)
+            logits = logits.masked_fill(taken, -float("inf"))
+            exhausted = taken.all(-1)
+            # Absorb completed samples without a NaN softmax or a fake triple.
+            logits = logits.masked_fill(exhausted.unsqueeze(-1), -float("inf"))
+            logits[:, :, 0] = torch.where(exhausted, 0., logits[:, :, 0])
+            lp = torch.log_softmax(logits, -1)
+            scores, flat_indices = (cumulative.unsqueeze(-1) + lp).flatten(1).topk(beam, -1)
+            parents, tokens = flat_indices // width, flat_indices % width
+            done = exhausted[batch_index, parents]
+            active = (~done) & torch.isfinite(scores)
+            sequences = torch.cat([
+                sequences[batch_index, parents], tokens.masked_fill(~active, -1).unsqueeze(-1)
+            ], -1)
+            states = states[batch_index, parents]
+            taken = taken[batch_index, parents].scatter(2, tokens.unsqueeze(-1), True)
+            updated = self.triple_decoder(
+                states.reshape(bsz * beam, 1, dim), memory,
+                memory_key_padding_mask=memory_pad).reshape(bsz, beam, 1, dim)
+            picked = h[batch_index, tokens].unsqueeze(2)
+            states = torch.where(active[:, :, None, None], updated + picked, states)
+            cumulative = scores
+        return sequences[:, 0]
+
+    def forward_eq11_global(self, h, hol_positions, entity_pad_mask,
+                            triple_pad_mask, gt_entities, gt_triples):
+        """Entity teacher forcing + Eq.11 + global triple pointer.
+
+        The entity decoder/pool/projection receive indirect triple gradients.
+        Entity scorer logits are not used for teacher-forced state updates;
+        this scorer needs L_e or L_m for training. No soft/ST estimator is added.
+        GT entities are decoder inputs even when L_e is disabled.
+        """
+        entity_repr, entity_pad = self.build_entity_pool(h, hol_positions, entity_pad_mask)
+        bsz = h.shape[0]
+        s_e = self.entity_init.expand(bsz, -1, -1)
+        probabilities, predictions = [], []
+        steps = gt_entities.shape[1] if gt_entities is not None else 0
+        for t in range(steps):
+            scores = self.entity_scorer(entity_repr, s_e[:, 0]).masked_fill(entity_pad, -float("inf"))
+            lp = torch.log_softmax(scores, -1)
+            target = gt_entities[:, t]
+            valid = target >= 0
+            picked = entity_repr[torch.arange(bsz, device=h.device), target.clamp(min=0)]
+            updated = self.entity_decoder(s_e, entity_repr, memory_key_padding_mask=entity_pad)
+            # Freeze padded samples so batch composition cannot change s_e_final.
+            s_e = torch.where(valid[:, None, None], updated + picked.unsqueeze(1), s_e)
+            probabilities.append(lp)
+            predictions.append(lp.argmax(-1).masked_fill(~valid, -1))
+        out = self._forward_global_triples(h, hol_positions, entity_pad_mask,
+                                           triple_pad_mask, gt_triples, s_e)
+        out.entity_logprobs = torch.stack(probabilities, 1) if probabilities else None
+        out.entity_indices = torch.stack(predictions, 1) if predictions else None
+        return out
+
+    @torch.no_grad()
+    def decode_eq11_global(self, h, hol_positions, entity_pad_mask,
+                           triple_pad_mask, beam_size=1, max_steps=None,
+                           max_entities=8):
+        """Predict entities greedily; inject s_e into GLOBAL triple greedy/beam.
+
+        Entity predictions affect triple STATES, never candidate membership.
+        Entity selection is without replacement. Finished samples are frozen.
+        No GT labels/owners are read, and no per-entity triple cap is used.
+        """
+        entity_repr, entity_pad = self.build_entity_pool(h, hol_positions, entity_pad_mask)
+        bsz, n_ent, _ = entity_repr.shape
+        limit = 8 if max_entities is None else int(max_entities)
+        if limit < 1:
+            raise ValueError("eq11_global max_entities must be positive")
+        steps = min(limit, int((~entity_pad).sum(-1).max()))
+        s_e = self.entity_init.expand(bsz, -1, -1)
+        taken = entity_pad.clone()
+        selected = []
+        batch = torch.arange(bsz, device=h.device)
+        for _ in range(steps):
+            active = ~taken.all(-1)
+            scores = self.entity_scorer(entity_repr, s_e[:, 0]).masked_fill(taken, -float("inf"))
+            nxt = scores.argmax(-1)
+            picked = entity_repr[batch, nxt]
+            updated = self.entity_decoder(s_e, entity_repr, memory_key_padding_mask=entity_pad)
+            s_e = torch.where(active[:, None, None], updated + picked.unsqueeze(1), s_e)
+            selected.append(nxt.masked_fill(~active, -1))
+            taken = taken.scatter(1, nxt[:, None], True)
+        ent_idx = (torch.stack(selected, 1) if selected else
+                   torch.empty(bsz, 0, dtype=torch.long, device=h.device))
+        tri_idx = self._decode_global_triples(
+            h, hol_positions, entity_pad_mask, triple_pad_mask,
+            beam_size=beam_size, max_steps=max_steps, entity_state=s_e)
+        return ent_idx, tri_idx
+
+    def _entity_latent_state(self, h, hol_positions, entity_pad_mask, predict=False):
+        """Label-free recurrence shared by A5/A6/A7; no selected-entity feedback.
+
+        The learned initial query attends to H_e once per input entity. This
+        input-derived length is identical in training and inference. Samples
+        freeze after their own entity count; padding never advances the state.
+        Optional scorer outputs are auxiliary and do not affect this recurrence.
+        A5 does not invoke the scorer and never reads GT entities or predicts E.
+        """
+        entity_repr, entity_pad = self.build_entity_pool(h, hol_positions, entity_pad_mask)
+        counts = (~entity_pad).sum(-1)
+        if bool((counts < 1).any()):
+            raise ValueError("entity latent state requires at least one input entity")
+        s_e = self.entity_init.expand(h.shape[0], -1, -1)
+        logits = []
+        for step in range(int(counts.max())):
+            if predict:
+                scores = self.entity_scorer(entity_repr, s_e[:, 0])
+                logits.append(scores.masked_fill(entity_pad, -float("inf")))
+            updated = self.entity_decoder(s_e, entity_repr, memory_key_padding_mask=entity_pad)
+            s_e = torch.where((step < counts)[:, None, None], updated, s_e)
+        return s_e, torch.stack(logits, 1) if logits else None
+
+    def forward_entity_latent(self, h, hol_positions, entity_pad_mask,
+                              triple_pad_mask, gt_entities, gt_triples):
+        predict = self.mode == "entity_joint"
+        s_e, logits = self._entity_latent_state(h, hol_positions, entity_pad_mask, predict)
+        out = self._forward_global_triples(h, hol_positions, entity_pad_mask,
+                                           triple_pad_mask, gt_triples, s_e)
+        if predict:
+            # Labels specify only output alignment/length for auxiliary losses;
+            # their values never feed the decoder or change triple probabilities.
+            steps = gt_entities.shape[1] if gt_entities is not None else logits.shape[1]
+            if steps > logits.shape[1]:
+                raise ValueError("GT entity sequence exceeds input entity count")
+            out.entity_logprobs = logits[:, :steps].log_softmax(-1)
+            out.entity_indices = out.entity_logprobs.argmax(-1)
+            if gt_entities is not None:
+                out.entity_indices = out.entity_indices.masked_fill(gt_entities < 0, -1)
+        return out
+
+    @torch.no_grad()
+    def decode_entity_latent(self, h, hol_positions, entity_pad_mask,
+                             triple_pad_mask, beam_size=1, max_steps=None,
+                             max_entities=8):
+        predict = self.mode == "entity_joint"
+        s_e, logits = self._entity_latent_state(h, hol_positions, entity_pad_mask, predict)
+        ent_idx = torch.empty(h.shape[0], 0, dtype=torch.long, device=h.device)
+        if predict:
+            cap = 8 if max_entities is None else int(max_entities)
+            if cap < 1:
+                raise ValueError("max_entities must be positive")
+            taken = entity_pad_mask.clone()
+            selected = []
+            for step in range(min(cap, logits.shape[1])):
+                active = ~taken.all(-1)
+                nxt = logits[:, step].masked_fill(taken, -float("inf")).argmax(-1)
+                selected.append(nxt.masked_fill(~active, -1))
+                taken = taken.scatter(1, nxt[:, None], True)
+            ent_idx = torch.stack(selected, 1)
+        tri_idx = self._decode_global_triples(
+            h, hol_positions, entity_pad_mask, triple_pad_mask,
+            beam_size=beam_size, max_steps=max_steps, entity_state=s_e)
+        return ent_idx, tri_idx
 
     def _apply_entity_constraint(
         self,

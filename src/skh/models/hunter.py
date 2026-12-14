@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -24,6 +24,9 @@ import torch.nn as nn
 from .embeddings import NumericalTripleEmbedding
 from .encoder import LocalGlobalEncoder, PositionalEncoding
 from .planner import HierarchicalKnowledgePlanner, PlannerOutput
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .pretrained_vectors import PretrainedInit
 
 
 class StructuredKnowledgeHunter(nn.Module):
@@ -39,6 +42,8 @@ class StructuredKnowledgeHunter(nn.Module):
         entity_aware: 是否启用 entity-aware local mask（False = plain transformer）。
         fusion_mode: ``parallel`` / ``cascade``。
         planner_mode: ``constrained`` / ``unconstrained``。
+        pretrained_init: 可选的预训练语义初始化（仅影响 embedding 表的初值，
+            表本身仍然参与训练）。None = 论文设定的随机初始化。
     """
 
     def __init__(
@@ -56,12 +61,15 @@ class StructuredKnowledgeHunter(nn.Module):
         n_value_buckets: int = 32,
         max_steps: int = 128,
         entity_stop_threshold: Optional[float] = None,
+        pretrained_init: Optional["PretrainedInit"] = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
 
         self.embedding = NumericalTripleEmbedding(
-            vocab_size=vocab_size, d_model=d_model, n_value_buckets=n_value_buckets
+            vocab_size=vocab_size, d_model=d_model,
+            n_value_buckets=n_value_buckets,
+            pretrained_init=pretrained_init,
         )
         self.pos_encoding = PositionalEncoding(d_model)
         self.encoder = LocalGlobalEncoder(
@@ -127,7 +135,7 @@ class StructuredKnowledgeHunter(nn.Module):
         # 把三元组所属实体 id 注入 planner（constrained 模式需要）
         self.planner._triple_entity_ids = batch.triple_entity_ids
 
-        gt_ent = batch.gt_entities if with_targets else None
+        gt_ent = batch.gt_entities if with_targets and self.planner.mode != "entity_state_only" else None
         gt_tri = batch.gt_triples if with_targets else None
 
         return self.planner(
@@ -170,6 +178,33 @@ class StructuredKnowledgeHunter(nn.Module):
             batch.triple_pad_mask,
         )
         self.planner._triple_entity_ids = batch.triple_entity_ids
+
+        if self.planner.mode == "triple_only":
+            tri_idx = self.planner.decode_triple_only(
+                h, batch.hol_positions, batch.entity_pad_mask, batch.triple_pad_mask,
+                beam_size=beam_size, max_steps=max_triple_steps,
+            )
+            # Entity metrics are derived from emitted triples, never from a selector.
+            owners = batch.triple_entity_ids.gather(1, tri_idx.clamp(min=0))
+            owners = owners.masked_fill(tri_idx < 0, -1)
+            rows = [torch.unique(row[row >= 0]) for row in owners]
+            ent_idx = torch.full((h.shape[0], max((r.numel() for r in rows), default=0)),
+                                 -1, dtype=torch.long, device=h.device)
+            for b, row in enumerate(rows):
+                ent_idx[b, :row.numel()] = row
+            return ent_idx, tri_idx
+
+        if self.planner.mode in ("entity_state_only", "entity_joint"):
+            return self.planner.decode_entity_latent(
+                h, batch.hol_positions, batch.entity_pad_mask, batch.triple_pad_mask,
+                beam_size=beam_size, max_steps=max_triple_steps, max_entities=max_entities,
+            )
+
+        if self.planner.mode == "eq11_global":
+            return self.planner.decode_eq11_global(
+                h, batch.hol_positions, batch.entity_pad_mask, batch.triple_pad_mask,
+                beam_size=beam_size, max_steps=max_triple_steps, max_entities=max_entities,
+            )
 
         if beam_size > 1:
             # beam_decode 返回 (tri_indices, total_logprob)；实体序列已由

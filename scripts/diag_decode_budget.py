@@ -51,8 +51,8 @@ def build_model(ckpt_path: str, vocab_size: int) -> StructuredKnowledgeHunter:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="results/run_main/checkpoints/best.pt")
-    ap.add_argument("--data-root", default="data/local")
+    ap.add_argument("--ckpt", default="results/ablation_v3_20261125/plus_matching/checkpoints/best.pt")
+    ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present")
     ap.add_argument("--split", default="test")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--scan-budget", action="store_true", help="扫描实体停止阈值")

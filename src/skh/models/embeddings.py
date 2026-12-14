@@ -15,6 +15,13 @@
     论文明确"from randomly initialized states"，即 embedding 表随机初始化后随
     hunter 一起训练（不是预训练词向量）。
 
+**可选旁路：预训练语义初始化**
+    ``NumericalTripleEmbedding`` 额外接受一个 ``pretrained_init`` 参数，可以
+    用预训练语言模型编码好的语义向量覆盖部分 embedding 行的**初始值**
+    （见 :mod:`skh.models.pretrained_vectors`）。这不改变模型结构、也不引入
+    任何运行时开销——表仍然照常参与训练，只是初值的来源不同。默认不启用，
+    以保持与论文设定一致。
+
 **Context-Aware Knowledge Embedding (§IV-A-b)** —— KdConv 用
     以 BERT 为骨干，把对话上下文 U 与第 i 个实体的第 j 条知识拼成
 
@@ -28,10 +35,13 @@ RotoWire 数值表路径在本次复现中是主线；KdConv 的 BERT 路径一�
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .pretrained_vectors import PretrainedInit
 
 # 特殊 token：实体标记 [HOL]（Fig.2 顶部）
 HOL_TOKEN = "[HOL]"
@@ -88,6 +98,7 @@ class NumericalTripleEmbedding(nn.Module):
         d_model: int = 300,
         n_value_buckets: int = 32,
         pad_id: int = 0,
+        pretrained_init: Optional["PretrainedInit"] = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -107,6 +118,39 @@ class NumericalTripleEmbedding(nn.Module):
             nn.ReLU(),
         )
         self.dropout = nn.Dropout(0.2)
+
+        self._embs = {
+            "entity": self.entity_emb,
+            "attr": self.attr_emb,
+            "value": self.value_emb,
+            "type": self.type_emb,
+        }
+        if pretrained_init is not None:
+            self.apply_pretrained_init(pretrained_init)
+
+    # ------------------------------------------------------------------
+    def apply_pretrained_init(self, init: "PretrainedInit") -> None:
+        """用预训练语义向量覆盖对应 embedding 表的行。
+
+        只覆盖 `masks[ch]` 为 True 的行（该通道中真正被预训练模型编码过的
+        token）。数值型属性值与特殊 token 保持随机初始化。
+
+        **注意：这些表仍然参与训练**——预训练向量只是初始值，不是冻结参数。
+        """
+        with torch.no_grad():
+            for ch, emb in self._embs.items():
+                if ch not in init.tables:
+                    continue
+                table = init.tables[ch].to(emb.weight.device, dtype=emb.weight.dtype)
+                mask = init.masks[ch].to(emb.weight.device, dtype=torch.bool)
+                if table.shape != emb.weight.shape:
+                    raise ValueError(
+                        f"通道 {ch} 形状不匹配: 预训练 {tuple(table.shape)} vs "
+                        f"embedding {tuple(emb.weight.shape)}"
+                    )
+                emb.weight[mask] = table[mask]
+                # padding 行保持为 0（padding_idx 的语义）
+                emb.weight[emb.padding_idx].zero_()
 
     def forward(
         self,

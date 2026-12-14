@@ -333,7 +333,8 @@ def collate(
         gt_triple_owner, torch.full_like(gt_triple_owner, -1),
     )
 
-    num_entities = torch.tensor([len(r) for r in gt_ent_rows], dtype=torch.long)
+    # Eq.14 normalizes by candidate entity count p, not the number of GT selections.
+    num_entities = entity_lens.clone()
 
     return Batch(
         entity_ids=entity_ids,

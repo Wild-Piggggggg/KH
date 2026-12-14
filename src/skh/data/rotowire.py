@@ -225,7 +225,8 @@ def load_split(
 
     Args:
         data_root: 数据根目录。两种布局均支持：
-            - 官方 ``new_ncpcc``（``data/rotowire_fg``），含 train/valid/test 子目录；
+            - 实验视图（``data/rebuild_rotowire_fg_ablation_all_present``），
+              含 train/valid/test 子目录；
             - 本地重划分（``data/local``），含 train/val/test 子目录。
         split: ``train`` / ``valid`` / ``val`` / ``test``。
         with_target: 是否读取目标文本。

@@ -56,8 +56,8 @@ def build_local_mask(entity_ids: torch.Tensor, pad_mask: Optional[torch.Tensor] 
         (i, j 都不是 padding) 且 (entity_ids[i] == entity_ids[j])
 
     **只屏蔽 padding 列（键方向），不屏蔽 padding 行（query 方向）**：
-    query 行全为 -inf 会让 softmax 产生 NaN。padding 行的无效性
-    由调用方的 ``key_padding_mask`` 处理（PyTorch 会自动将其输出置零）。
+    query 行全为 -inf 会让 softmax 产生 NaN。因此 padding query 允许
+    关注任意有效 key；其最终输出由 encoder/hunter 显式清零。
     """
     bsz, seq_len = entity_ids.shape
     same_entity = entity_ids.unsqueeze(2) == entity_ids.unsqueeze(1)   # [B, T, T]
@@ -65,8 +65,8 @@ def build_local_mask(entity_ids: torch.Tensor, pad_mask: Optional[torch.Tensor] 
     # 组合成 "valid" 布尔矩阵
     valid = same_entity
     if pad_mask is not None:
-        # j 有效才允许被关注（键方向）
-        valid = valid & (~pad_mask).unsqueeze(1)
+        # Padding queries may attend valid keys to avoid all-masked rows.
+        valid = (valid | pad_mask.unsqueeze(2)) & (~pad_mask).unsqueeze(1)
 
     # bool mask：True = 不可关注
     mask = ~valid
@@ -136,7 +136,7 @@ class LocalGlobalEncoder(nn.Module):
     消融开关：
         - ``entity_aware=False``：local encoder 退化为全 0 mask，即退化成
           **Plain Transformer Encoder**（Table V 第 1 行）。
-        - ``n_fusion=0``：不做融合，直接用 global 表示（也是 plain 的变体）。
+        - ``n_fusion=0``：plain 只运行 global；entity-aware 同时运行 local/global，输出直接相加 L + G。
         - ``n_fusion=1/2``：对应 Table V 后两行。
     """
 
@@ -212,11 +212,24 @@ class LocalGlobalEncoder(nn.Module):
 
         global_mask = build_global_mask(pad_mask, seq_len, device, n_heads=self.n_heads)
 
+        if self.n_fusion == 0:
+            global_ = self.global_encoder(
+                h0, mask=global_mask, src_key_padding_mask=key_padding_mask)
+            if self.entity_aware:
+                # A2 ADDS local entity encoding to global encoding; it does not
+                # replace the global branch. Direct addition is the user-defined
+                # no-LG baseline: no scaling, sigmoid gate or new parameters.
+                local = self.local_encoder(
+                    h0, mask=local_mask, src_key_padding_mask=key_padding_mask)
+                h = local + global_
+            else:
+                h = global_
+            if pad_mask is not None:
+                h = h.masked_fill(pad_mask.unsqueeze(-1), 0.0)
+            return self.dropout(h)
+
         local = self.local_encoder(h0, mask=local_mask, src_key_padding_mask=key_padding_mask)
         global_ = self.global_encoder(h0, mask=global_mask, src_key_padding_mask=key_padding_mask)
-
-        if self.n_fusion == 0:
-            return self.dropout(global_)
 
         if self.fusion_mode == "cascade":
             h = local

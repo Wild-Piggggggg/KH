@@ -6,7 +6,7 @@
    ``*_content_plan_tks.txt`` 逐条完全一致。
 
 用法:
-    python scripts/verify_alignment.py --data-root data/rotowire_fg --split valid
+    python scripts/verify_alignment.py --data-root data/rebuild_rotowire_fg_ablation_all_present --split valid
 """
 
 from __future__ import annotations
@@ -22,27 +22,45 @@ from skh.data.rotowire import DELIM, load_split, parse_records  # noqa: E402
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-root", default="data/rotowire_fg")
+    ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present")
     ap.add_argument("--split", default="valid")
     args = ap.parse_args()
 
     d = os.path.join(args.data_root, args.split)
-    src_path = os.path.join(d, f"src_{args.split}.norm.trim.ncp.txt")
-    plan_path = os.path.join(d, f"{args.split}_content_plan_ids.ncp.txt")
+    # 兼容两种布局：官方命名（src_<split>.norm.trim.ncp.txt）与本地重划分命名（src.txt）
+    official_src = os.path.join(d, f"src_{args.split}.norm.trim.ncp.txt")
+    official_plan = os.path.join(d, f"{args.split}_content_plan_ids.ncp.txt")
+    if os.path.exists(official_src):
+        src_path = official_src
+        plan_path = official_plan
+    else:
+        src_path = os.path.join(d, "src.txt")
+        plan_path = os.path.join(d, "plan_ids.txt")
     tks_path = os.path.join(d, f"{args.split}_content_plan_tks.txt")
+    if not os.path.exists(tks_path):
+        tks_path = os.path.join(d, "plan_tks.txt")
 
     with open(src_path, encoding="utf-8") as f:
         src_lines = [ln.rstrip("\n") for ln in f]
     with open(plan_path, encoding="utf-8") as f:
         plan_lines = [ln.strip() for ln in f]
-    with open(tks_path, encoding="utf-8") as f:
-        tks_lines = [ln.rstrip("\n") for ln in f]
+    # token oracle 可能不存在（重建数据未随附）；缺失时跳过 token 相关校验
+    has_tks = os.path.exists(tks_path)
+    tks_lines = []
+    if has_tks:
+        with open(tks_path, encoding="utf-8") as f:
+            tks_lines = [ln.rstrip("\n") for ln in f]
+    else:
+        print(f"[warn] 未找到 token oracle（{tks_path}），跳过 token 一致性校验")
 
     # ---- 1. 偏移量直方图 ----
     offsets = {}
     for i in range(len(src_lines)):
         line = src_lines[i].split()
         ids = [int(x) for x in plan_lines[i].split()]
+        if not has_tks:
+            offsets["no_oracle"] = offsets.get("no_oracle", 0) + 1
+            continue
         tk = tks_lines[i].split()
         matched = False
         for off in range(0, 8):
@@ -64,23 +82,28 @@ def main() -> None:
 
     # ---- 2. 解析器反解校验 ----
     samples = load_split(args.data_root, args.split)
-    n_exact, n_partial, n_bad = 0, 0, 0
-    bad_examples = []
-    for s in samples:
-        official = tks_lines[s.sample_id].split()
-        ours = [s.triples[i].record_str for i in s.gt_triple_idx]
-        if official == ours:
-            n_exact += 1
-        elif set(official) == set(ours):
-            n_partial += 1
-            if len(bad_examples) < 3:
-                bad_examples.append((s.sample_id, "ORDER", official[:3], ours[:3]))
-        else:
-            n_bad += 1
-            if len(bad_examples) < 6:
-                bad_examples.append(
-                    (s.sample_id, "SET", official[:3], ours[:3], len(official), len(ours))
-                )
+    if not has_tks:
+        print("[parser] 无 token oracle，跳过反解校验")
+        n_exact = n_partial = n_bad = 0
+        bad_examples = []
+    else:
+        n_exact, n_partial, n_bad = 0, 0, 0
+        bad_examples = []
+        for s in samples:
+            official = tks_lines[s.sample_id].split()
+            ours = [s.triples[i].record_str for i in s.gt_triple_idx]
+            if official == ours:
+                n_exact += 1
+            elif set(official) == set(ours):
+                n_partial += 1
+                if len(bad_examples) < 3:
+                    bad_examples.append((s.sample_id, "ORDER", official[:3], ours[:3]))
+            else:
+                n_bad += 1
+                if len(bad_examples) < 6:
+                    bad_examples.append(
+                        (s.sample_id, "SET", official[:3], ours[:3], len(official), len(ours))
+                    )
 
     total = len(samples)
     print(f"[parser] {args.split}: total={total} exact={n_exact} set-equal(order differs)={n_partial} mismatch={n_bad}")

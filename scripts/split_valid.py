@@ -1,5 +1,11 @@
 """用官方 valid split 重划分本地 train/val/test。
 
+⚠️ **状态（2026-12-04）**：其产物 ``data/local`` 已删除，本脚本默认路径已失效。
+   保留脚本是为了留存「小数据集」这一历史实验的**构造方法**（顺序切分 + 格式
+   兼容官方 ``new_ncpcc``），供需要复现早期实验时使用。
+   当前唯一数据集是 ``data/rebuild_rotowire_fg_ablation_all_present``
+   （官方 train/valid/test 划分，5162/1125/1119），不需要重划分。
+
 背景
 ----
 Wang (2019) ``new_ncpcc`` 预处理产物中，官方 train / test split 的
@@ -30,7 +36,7 @@ Wang (2019) ``new_ncpcc`` 预处理产物中，官方 train / test split 的
 
 用法
 ----
-    python scripts/split_valid.py --data-root data/rotowire_fg --out-root data/local
+    python scripts/split_valid.py --data-root <含官方 valid 布局的目录> --out-root data/local
 """
 
 from __future__ import annotations
@@ -71,7 +77,7 @@ def split_ratios(n: int, ratios: Tuple[float, float, float]) -> Dict[str, List[i
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-root", default="data/rotowire_fg", help="官方数据根目录")
+    ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present", help="官方数据根目录")
     ap.add_argument("--out-root", default="data/local", help="本地重划分输出目录")
     ap.add_argument("--source-split", default="valid", help="用于重划分的官方 split")
     ap.add_argument(

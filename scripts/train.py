@@ -15,8 +15,8 @@
 
 用法::
 
-    python scripts/train.py --config configs/rotowire_local.yaml
-    python scripts/train.py --data-root data/local --epochs 30 --d-model 600
+    python scripts/train.py --config configs/rotowire_main.yaml
+    python scripts/train.py --epochs 30 --d-model 600
 """
 
 from __future__ import annotations
@@ -53,9 +53,14 @@ def set_seed(seed: int) -> None:
 @dataclass
 class Config:
     # ---- 数据 ----
-    data_root: str = "data/local"
+    # 唯一的数据集（自行抓取重建，官方 train/valid/test 划分，
+    # train 5162 / valid 1125 / test 1119，vocab 1246）。
+    #
+    # 曾有一个把官方 valid 重划分成 train/val/test 的小版本
+    # （900/112/113，vocab 1190），已于 2026-12-04 删除。
+    data_root: str = "data/rebuild_rotowire_fg_ablation_all_present"
     train_split: str = "train"
-    val_split: str = "val"
+    val_split: str = "valid"
     test_split: str = "test"
 
     # ---- 模型 ----
@@ -66,7 +71,7 @@ class Config:
     n_fusion: int = 1           # LG 融合层数 N（Table V）
     entity_aware: bool = True   # False = Plain Transformer Encoder
     fusion_mode: str = "parallel"
-    planner_mode: str = "constrained"   # constrained / unconstrained
+    planner_mode: str = "constrained"   # constrained / unconstrained / triple_only / eq11_global
     max_steps: int = 128
 
     # ---- 训练 ----
@@ -88,6 +93,22 @@ class Config:
     output_dir: str = "results/run_local"
     n_value_buckets: int = 32
     eval_every: int = 1         # 每几个 epoch 用贪心解码评测一次
+
+    # ---- 预训练语义初始化（可选旁路，默认关闭以符合论文 §IV-A）----
+    # 启用后：预训练模型离线编码词表 -> PCA 投影到 d_model -> 覆盖 embedding
+    # 表的对应行作为**初值**。表本身仍然参与训练，模型结构不变。
+    pretrained_emb: bool = False
+    pretrained_projection: str = "pca"  # raw = 原维度，仅统一缩放，不做 PCA
+    pretrained_model: str = "sentence-transformers/all-mpnet-base-v2"
+    # 池化方式：None = 按模型自动选（mpnet -> mean；Qwen3-Embedding -> last_token）
+    pretrained_pooling: Optional[str] = None
+    pretrained_cache: Optional[str] = None   # None = data/<root>/pretrained/<tag>_d<d_model>.npz
+    pretrained_rebuild: bool = False         # 强制重建缓存
+    pretrained_whiten_alpha: float = 0.0     # 白化强度（0=不白化, 1=完全白化）
+    pretrained_instruct: Optional[str] = None  # 任务指令，默认不加（对称相似度场景）
+    pretrained_max_length: int = 32          # 编码截断长度
+    pretrained_dtype: str = "float32"        # 模型加载精度
+    pretrained_n_remove_common: int = 0      # PCA 前去掉的公共主方向个数（0=不去）
 
     # ---- 解码期超参（在验证集上网格搜索得到，不参与训练）----
     max_entities: Optional[int] = None      # 最多选多少个实体
@@ -145,6 +166,7 @@ def run_eval(
     max_batches: Optional[int] = None,
     max_entities: Optional[int] = None,
     triples_per_entity: Optional[int] = None,
+    predictions_path: Optional[str] = None,
 ) -> dict:
     """推理评测：解码 -> 计算 CS / Entity 指标。
 
@@ -158,6 +180,7 @@ def run_eval(
     gt_triples: List[set] = []
     gt_entities: List[set] = []
     triple_entity_ids: List[List[int]] = []
+    prediction_rows = []
 
     for bi, batch in enumerate(loader):
         if max_batches is not None and bi >= max_batches:
@@ -187,10 +210,18 @@ def run_eval(
             gt_entities.append(ge)
             gt_triples.append(gt)
             triple_entity_ids.append(batch.triple_entity_ids[b].cpu().tolist())
+            if predictions_path is not None:
+                prediction_rows.append(dict(sample_id=batch.sample_ids[b],
+                    pred_triples=sorted(pt), pred_entities=sorted(pe),
+                    gt_triples=sorted(gt), gt_entities=sorted(ge),
+                    triple_entity_ids=triple_entity_ids[-1]))
 
     res = evaluate_predictions(
         pred_triples, pred_entities, gt_triples, gt_entities, triple_entity_ids
     )
+    if predictions_path is not None:
+        with open(predictions_path, 'w', encoding='utf-8') as f:
+            json.dump(prediction_rows, f, ensure_ascii=False)
     model.train()
     return res.as_dict()
 
@@ -206,7 +237,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=None)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--n-fusion", type=int, default=None)
-    ap.add_argument("--planner-mode", default=None, choices=["constrained", "unconstrained"])
+    ap.add_argument("--planner-mode", default=None, choices=["constrained", "unconstrained", "triple_only", "eq11_global", "entity_state_only", "entity_joint"])
     ap.add_argument("--entity-aware", dest="entity_aware", action="store_true", default=None)
     ap.add_argument("--no-entity-aware", dest="entity_aware", action="store_false")
     ap.add_argument("--w-triple", type=float, default=None)
@@ -216,9 +247,27 @@ def main() -> None:
     ap.add_argument("--max-train-batches", type=int, default=None, help="调试：限制每 epoch 批数")
     ap.add_argument("--eval-every", type=int, default=1, help="每几个 epoch 评一次")
     ap.add_argument("--quick", action="store_true", help="快速冒烟：2 epoch + 少量 batch")
+    ap.add_argument("--pretrained-emb", dest="pretrained_emb", action="store_true",
+                    default=None, help="启用预训练语义初始化")
+    ap.add_argument("--no-pretrained-emb", dest="pretrained_emb", action="store_false",
+                    help="禁用预训练语义初始化（论文设定）")
+    ap.add_argument("--pretrained-model", default=None,
+                    help="预训练模型名或本地路径")
+    ap.add_argument("--pretrained-rebuild", action="store_true", default=None,
+                    help="强制重建预训练向量缓存")
+    ap.add_argument("--pretrained-pooling", default=None,
+                    choices=["mean", "cls", "last_token"],
+                    help="池化方式（默认按模型自动选）")
+    ap.add_argument("--pretrained-dtype", default=None,
+                    choices=["float32", "float16", "bfloat16"],
+                    help="预训练模型加载精度")
     args = ap.parse_args()
 
     cfg = load_config(args)
+    if cfg.planner_mode == "triple_only" and (cfg.w_entity != 0 or cfg.w_matching != 0):
+        raise ValueError("triple_only requires w_entity=0 and w_matching=0")
+    if cfg.planner_mode == "entity_state_only" and (cfg.w_entity != 0 or cfg.w_matching != 0):
+        raise ValueError("entity_state_only predicts no entities and requires w_entity=w_matching=0")
     if args.quick:
         cfg.epochs = 2
         cfg.batch_size = 4
@@ -241,6 +290,53 @@ def main() -> None:
     bucket_bounds = compute_value_buckets(train_samples + val_samples + test_samples,
                                           cfg.n_value_buckets)
     print(f"[data] vocab={len(vocab)} value_range=[{bucket_bounds['min']:.1f}, {bucket_bounds['max']:.1f}]")
+
+    # ---------------- 预训练语义初始化（可选）----------------
+    pretrained_init = None
+    if cfg.pretrained_emb:
+        from skh.models.pretrained_vectors import (
+            CHANNELS,
+            collect_channel_tokens,
+            load_or_build_init,
+            resolve_encoder_spec,
+        )
+
+        tag = cfg.pretrained_model.rstrip("/").split("/")[-1]
+        suffix = "" if cfg.pretrained_projection == "pca" else f"_{cfg.pretrained_projection}"
+        cache = cfg.pretrained_cache or os.path.join(
+            cfg.data_root, "pretrained", f"{tag}_d{cfg.d_model}{suffix}.npz"
+        )
+        channel_tokens = collect_channel_tokens(train_samples + val_samples + test_samples)
+        eff_pooling = cfg.pretrained_pooling or resolve_encoder_spec(
+            cfg.pretrained_model)["pooling"]
+        t_pre = time.time()
+        pretrained_init = load_or_build_init(
+            vocab.itos, channel_tokens,
+            model_name=cfg.pretrained_model,
+            d_model=cfg.d_model,
+            cache_path=cache,
+            device=device,
+            seed=cfg.seed,
+            pooling=eff_pooling,
+            rebuild=cfg.pretrained_rebuild,
+            whiten_alpha=cfg.pretrained_whiten_alpha,
+            instruct=cfg.pretrained_instruct,
+            max_length=cfg.pretrained_max_length,
+            dtype=cfg.pretrained_dtype,
+            n_remove_common=cfg.pretrained_n_remove_common,
+            projection=cfg.pretrained_projection,
+        )
+        print(f"[pretrained] projection={cfg.pretrained_projection} 模型={cfg.pretrained_model} "
+              f"pooling={eff_pooling} "
+              f"hidden={pretrained_init.meta.get('hidden_size')} "
+              f"-> d_model={cfg.d_model} "
+              f"whiten_alpha={pretrained_init.meta.get('whiten_alpha')} "
+              f"({time.time() - t_pre:.1f}s)")
+        for ch in CHANNELS:
+            print(f"[pretrained]   通道 {ch:7s} 覆盖率 {pretrained_init.coverage.get(ch, 0.0):.1%}")
+        print(f"[pretrained] 缓存 -> {cache}")
+    else:
+        print("[pretrained] 未启用（论文 §IV-A：随机初始化）")
 
     train_ds = CollateDataset(train_samples, vocab, bucket_bounds, cfg.n_value_buckets)
     val_ds = CollateDataset(val_samples, vocab, bucket_bounds, cfg.n_value_buckets)
@@ -272,6 +368,7 @@ def main() -> None:
         planner_mode=cfg.planner_mode,
         n_value_buckets=cfg.n_value_buckets,
         max_steps=cfg.max_steps,
+        pretrained_init=pretrained_init,
     ).to(device)
     print(f"[model] 参数 {model.num_parameters() / 1e6:.2f}M  device={device}")
 
@@ -333,12 +430,19 @@ def main() -> None:
                 num_entities=batch.num_entities,
                 gt_triple_owner=batch.gt_triple_owner,
             )
+            if not bool(torch.isfinite(loss)):
+                raise FloatingPointError(
+                    f"Non-finite training loss at epoch={epoch}, batch={bi}: {parts}"
+                )
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             opt.step()
             sched.step()
             global_step += 1
+
+            if (bi + 1) % 100 == 0:
+                log(f"[progress] epoch={epoch} batch={bi+1}/{len(train_loader)} loss={loss.item():.4f} elapsed={time.time()-t_start:.0f}s")
 
             epoch_loss += loss.item()
             n_batches += 1
@@ -378,6 +482,7 @@ def main() -> None:
                     "bucket_bounds": bucket_bounds,
                     "epoch": epoch,
                     "val_cs_f1": f1,
+                    "pretrained_meta": (pretrained_init.meta if pretrained_init else None),
                 }, ckpt)
                 msg += f"  * saved (best F1={f1 * 100:.2f})"
 
@@ -394,6 +499,7 @@ def main() -> None:
         model, test_loader, device, beam_size=cfg.beam_size,
         max_entities=cfg.max_entities,
         triples_per_entity=cfg.triples_per_entity,
+        predictions_path=os.path.join(cfg.output_dir, "tables", "test_predictions.json"),
     )
     log(f"[final] TEST (beam={cfg.beam_size}): "
         f"CS P={test_metrics['cs_micro_precision'] * 100:.2f} "
@@ -408,6 +514,7 @@ def main() -> None:
         "best_epoch": best_epoch,
         "best_val_cs_f1": best_f1,
         "test_metrics": test_metrics,
+        "pretrained_meta": (pretrained_init.meta if pretrained_init else None),
         "history": history,
     }
     with open(os.path.join(cfg.output_dir, "tables", "summary.json"), "w", encoding="utf-8") as f:
