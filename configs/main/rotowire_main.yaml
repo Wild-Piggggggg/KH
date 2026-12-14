@@ -19,7 +19,7 @@
 #
 # 注意：本配置的 planner_mode 是 constrained（层级路径）。
 # 论文 Table V/VI 的消融用的是 triple_only / entity_state_only / entity_joint，
-# 那套配置见 ``configs/ablation_v3_baseline/``。
+# 那套配置见 ``configs/ablation/v3/``。
 
 data_root: data/rebuild_rotowire_fg_ablation_all_present
 train_split: train
