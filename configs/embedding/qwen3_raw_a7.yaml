@@ -39,3 +39,4 @@ pretrained_whiten_alpha: 0.0
 pretrained_instruct: null
 pretrained_max_length: 32
 pretrained_n_remove_common: 0
+early_stop_patience: 5

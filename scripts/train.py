@@ -94,6 +94,11 @@ class Config:
     n_value_buckets: int = 32
     eval_every: int = 1         # 每几个 epoch 用贪心解码评测一次
 
+    # ---- early stopping（按验证集 CS F1）----
+    # patience=None 表示关闭（保持论文的固定 30 epoch 设定）。
+    early_stop_patience: Optional[int] = None
+    early_stop_min_delta: float = 0.0   # 改善小于该值视为未改善
+
     # ---- 预训练语义初始化（可选旁路，默认关闭以符合论文 §IV-A）----
     # 启用后：预训练模型离线编码词表 -> PCA 投影到 d_model -> 覆盖 embedding
     # 表的对应行作为**初值**。表本身仍然参与训练，模型结构不变。
@@ -125,11 +130,14 @@ def load_config(args) -> Config:
             if hasattr(cfg, k):
                 setattr(cfg, k, v)
     # 命令行覆盖
+    args_to_cfg = {"patience": "early_stop_patience",
+                   "early_stop_min_delta": "early_stop_min_delta"}
     for k, v in vars(args).items():
         if k in ("config", "func") or v is None:
             continue
-        if hasattr(cfg, k):
-            setattr(cfg, k, v)
+        target = args_to_cfg.get(k, k)
+        if hasattr(cfg, target):
+            setattr(cfg, target, v)
     return cfg
 
 
@@ -246,6 +254,10 @@ def main() -> None:
     ap.add_argument("--beam-size", type=int, default=None)
     ap.add_argument("--max-train-batches", type=int, default=None, help="调试：限制每 epoch 批数")
     ap.add_argument("--eval-every", type=int, default=1, help="每几个 epoch 评一次")
+    ap.add_argument("--patience", type=int, default=None,
+                    help="early stopping 耐心轮数（按验证 CS F1；默认关闭）")
+    ap.add_argument("--early-stop-min-delta", type=float, default=None,
+                    help="验证 CS F1 改善低于该值视为未改善")
     ap.add_argument("--quick", action="store_true", help="快速冒烟：2 epoch + 少量 batch")
     ap.add_argument("--pretrained-emb", dest="pretrained_emb", action="store_true",
                     default=None, help="启用预训练语义初始化")
@@ -404,6 +416,7 @@ def main() -> None:
 
     best_f1 = -1.0
     best_epoch = -1
+    epochs_without_improve = 0
     history: List[dict] = []
     global_step = 0
     t_start = time.time()
@@ -471,9 +484,10 @@ def main() -> None:
             history.append({"epoch": epoch, "train_loss": epoch_loss / max(1, n_batches),
                             **{k: v for k, v in metrics.items()}})
 
-            if f1 > best_f1:
+            if f1 > best_f1 + cfg.early_stop_min_delta:
                 best_f1 = f1
                 best_epoch = epoch
+                epochs_without_improve = 0
                 ckpt = os.path.join(cfg.output_dir, "checkpoints", "best.pt")
                 torch.save({
                     "model": model.state_dict(),
@@ -485,6 +499,14 @@ def main() -> None:
                     "pretrained_meta": (pretrained_init.meta if pretrained_init else None),
                 }, ckpt)
                 msg += f"  * saved (best F1={f1 * 100:.2f})"
+            else:
+                epochs_without_improve += 1
+                if (cfg.early_stop_patience is not None
+                        and epochs_without_improve >= cfg.early_stop_patience):
+                    log(msg)
+                    log(f"[early-stop] 验证 CS F1 连续 {epochs_without_improve} 轮未改善"
+                        f"（最优 epoch={best_epoch}, F1={best_f1 * 100:.2f}），提前结束。")
+                    break
 
         log(msg)
 

@@ -54,3 +54,4 @@ pretrained_whiten_alpha: 0.0      # 0 = 不白化（白化会破坏语义关系�
 pretrained_instruct: null        # 不加指令（对称 token→token 相似度场景）
 pretrained_max_length: 32
 pretrained_n_remove_common: 0
+early_stop_patience: 5

@@ -55,3 +55,4 @@ pretrained_instruct: null          # 不加指令（对称 token→token 相似�
 pretrained_max_length: 32
 pretrained_n_remove_common: 0     # 实测对 Qwen3 无增益，保持 0
 # 缓存：data/rebuild_rotowire_fg_ablation_all_present/pretrained/Qwen3-Embedding-0.6B_d600.npz
+early_stop_patience: 5
