@@ -180,11 +180,12 @@ def main() -> None:
     )
     ok = check("实体1的三元组保留", bool((out_scores[0, 2:] == 0).all()))
     ok &= check("实体0的三元组被屏蔽", bool(torch.isinf(out_scores[0, :2]).all()))
-    # 实体分支一个都没选 -> 不施加约束（全池可选）
+    # 新语义：约束只看当前 GT owner（分组推理逐实体发射），与实体分支
+    # 已选集合无关；即使该集合为空，当前 owner 的三元组仍可选、其余屏蔽。
     out2 = planner._apply_entity_constraint(
         scores, torch.tensor([[-1]]), gt_t, 0
     )
-    ok &= check("无选中实体时退回全池", bool(torch.isfinite(out2).all()))
+    ok &= check("当前owner约束与已选集合无关", bool((out2[0, 2:] == 0).all() and torch.isinf(out2[0, :2]).all()))
     all_ok &= ok
 
     # ---------------- 7. GT 分组对齐 ----------------

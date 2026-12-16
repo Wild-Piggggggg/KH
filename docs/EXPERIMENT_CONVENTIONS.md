@@ -86,3 +86,11 @@ results/<类别>/<主题>_<YYYYMMDD>/<消融行>__<唯一变量>__s<seed>/
 - [ ] 消融配置与基准的差异仅限唯一变量（`scripts/tests/test_ablation_configs.py` 通过）。
 - [ ] `scripts/tests/` 全部自检通过。
 - [ ] 文档里的结果标注了 seed 数与是否显著。
+
+---
+
+## 9. 当前有效结果（2026-12-16 清理后）
+
+- 主实验：`results/paperfix_20261215/rotowire_paperfix__s42/`，配置 `configs/main/rotowire_paperfix.yaml`。
+- 链式消融：`results/ablation/paperfix_chain_20261216/<配置>__s42/`，配置 `configs/ablation/constrained_chain/`。
+- 旧的 v3、multiseed、pretrained embedding 与旧链式 `results/` 已移出工作区，不再作为有效结果引用；历史数字只在明确标注“历史”的文档中作为背景出现。

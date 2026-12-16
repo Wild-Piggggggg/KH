@@ -37,7 +37,7 @@ from train import CollateDataset
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="results/ablation_v3_20261125/plus_matching/checkpoints/best.pt")
+    ap.add_argument("--ckpt", default="results/paperfix_20261215/rotowire_paperfix__s42/checkpoints/best.pt")
     ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present")
     ap.add_argument("--split", default="val")
     ap.add_argument("--batch-size", type=int, default=8)
@@ -57,6 +57,19 @@ def main() -> None:
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=ds.collate_fn)
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+
+    # Prefer the exact vocab saved in the checkpoint (train-split vocab
+    # since the transductive-vocab fix); fall back to rebuilding.
+    try:
+        _ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        if _ck.get("vocab_itos"):
+            from skh.models.embeddings import Vocabulary as _Vocab
+            _v = _Vocab(); _v.itos = list(_ck["vocab_itos"]); _v.stoi = {t:i for i,t in enumerate(_v.itos)}
+            vocab = _v
+            print(f"[vocab] from ckpt vocab_itos size={len(_v.itos)}")
+            if _ck.get("bucket_bounds"): bounds = _ck["bucket_bounds"]
+    except Exception as _e:
+        print(f"[vocab] ckpt vocab unavailable ({_e}); using rebuilt vocab")
     cfg = ckpt["config"]
     model = StructuredKnowledgeHunter(
         vocab_size=len(vocab),

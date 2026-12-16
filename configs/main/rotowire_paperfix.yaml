@@ -1,0 +1,62 @@
+# RotoWire-FG 主配置（自行抓取重建的大数据集）
+#
+# 数据：`data/rebuild_rotowire_fg_ablation_all_present`
+#   官方 train/valid/test 划分，train 5162 / valid 1125 / test 1119，
+#   vocab 1246。原始标签、官方顺序、重复样本全部保留，只跳过输入缺失的行
+#   （train 70 行、valid 0 行、test 0 行）。
+#
+# 这是**唯一的数据集**。早期还并存过一个 ``data/local``——把官方 valid
+# 重新划分成 train/val/test 的小版本（900/112/113，vocab 1190），已于
+# 2026-12-04 连同其配置 ``configs/rotowire_small.yaml`` 一并删除。
+#
+# 论文 §V-C 实现细节：
+#   - word embedding size = 600
+#   - 2 层 encoder/decoder，2 个 attention head
+#   - AdamW, lr = 1e-4
+#   - dropout = 0.2
+#   - beam size = 5
+#   - 训练 30 epoch，用验证集 content selection F1 选最优
+#
+# 注意：本配置的 planner_mode 是 constrained（层级路径）。
+# 论文 Table V/VI 的消融用的是 triple_only / entity_state_only / entity_joint，
+# 那套配置见 ``configs/ablation/v3/``。
+
+data_root: data/rebuild_rotowire_fg_ablation_all_present
+train_split: train
+val_split: valid
+test_split: test
+
+d_model: 600
+n_layers: 2
+n_heads: 2
+dropout: 0.2
+n_fusion: 1
+entity_aware: true
+fusion_mode: parallel
+planner_mode: constrained
+max_steps: 128
+
+epochs: 30
+batch_size: 8
+lr: 1.0e-4
+weight_decay: 0.01
+grad_clip: 1.0
+beam_size: 5
+warmup_steps: 200
+seed: 42
+
+w_triple: 1.0
+w_entity: 1.0
+w_matching: 1.0
+
+output_dir: results/paperfix_20261215/rotowire_paperfix__s42
+n_value_buckets: 32
+eval_every: 1
+
+# ---- 解码期超参（在验证集上网格搜索得到，不参与训练）----
+# 详见 scripts/eval_final.py 与 scripts/tune_decode.py
+beam_size: 5
+max_entities: 10          # 验证集重搜最优 (beam=5): 8->10
+triples_per_entity: 4     # 验证集重搜最优 (beam=5): 5->4（置信度/熵停止已验证无效并移除，见审计报告§7）
+
+early_stop_patience: 6

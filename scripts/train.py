@@ -298,9 +298,14 @@ def main() -> None:
     test_samples = load_split(cfg.data_root, cfg.test_split)
     print(f"[data] train={len(train_samples)} val={len(val_samples)} test={len(test_samples)}")
 
-    vocab = build_vocab(train_samples + val_samples + test_samples)
-    bucket_bounds = compute_value_buckets(train_samples + val_samples + test_samples,
-                                          cfg.n_value_buckets)
+    # Vocab & bucket bounds from TRAIN only (old code used train+val+test,
+    # a transductive leak: test-only tokens got trained embeddings via the
+    # shared table and val/test-only numerals shifted bucket edges).
+    # Consequence: tokens unseen in train now map to UNK instead of getting
+    # their own row. Checkpoints saved from now on carry vocab_itos, and
+    # eval scripts prefer it, so eval vocab == train-time vocab.
+    vocab = build_vocab(train_samples)
+    bucket_bounds = compute_value_buckets(train_samples, cfg.n_value_buckets)
     print(f"[data] vocab={len(vocab)} value_range=[{bucket_bounds['min']:.1f}, {bucket_bounds['max']:.1f}]")
 
     # ---------------- 预训练语义初始化（可选）----------------

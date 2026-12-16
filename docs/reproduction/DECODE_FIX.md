@@ -1,3 +1,5 @@
+> 历史记录：解码修复的最终验证以 `docs/reproduction/PAPER_CONSISTENCY_AUDIT_20261215.md` 与修正后结果为准。
+
 # 解码逻辑修复记录
 
 ## 背景

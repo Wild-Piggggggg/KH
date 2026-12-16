@@ -7,7 +7,7 @@
 
 用法::
 
-    python scripts/eval_final.py --ckpt results/ablation_v3_20261125/plus_matching/checkpoints/best.pt
+    python scripts/eval_final.py --ckpt results/paperfix_20261215/rotowire_paperfix__s42/checkpoints/best.pt
     python scripts/eval_final.py --with-baseline
 """
 
@@ -85,10 +85,10 @@ def evaluate(model, loader, device, beam_size, max_entities, triples_per_entity)
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="results/ablation_v3_20261125/plus_matching/checkpoints/best.pt")
+    ap.add_argument("--ckpt", default="results/paperfix_20261215/rotowire_paperfix__s42/checkpoints/best.pt")
     ap.add_argument("--data-root", default="data/rebuild_rotowire_fg_ablation_all_present")
     ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--out", default="results/ablation_v3_20261125/plus_matching/tables/final_eval.json")
+    ap.add_argument("--out", default="results/paperfix_20261215/rotowire_paperfix__s42/tables/final_eval.json")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -98,6 +98,19 @@ def main() -> None:
         all_samples += load_split(args.data_root, sp, limit=None)
     vocab = build_vocab(all_samples)
     bounds = compute_value_buckets(all_samples, 32)
+
+    # Prefer the exact vocab saved in the checkpoint (train-split vocab
+    # since the transductive-vocab fix); fall back to rebuilding.
+    try:
+        _ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        if _ck.get("vocab_itos"):
+            from skh.models.embeddings import Vocabulary as _Vocab
+            _v = _Vocab(); _v.itos = list(_ck["vocab_itos"]); _v.stoi = {t:i for i,t in enumerate(_v.itos)}
+            vocab = _v
+            print(f"[vocab] from ckpt vocab_itos size={len(_v.itos)}")
+            if _ck.get("bucket_bounds"): bounds = _ck["bucket_bounds"]
+    except Exception as _e:
+        print(f"[vocab] ckpt vocab unavailable ({_e}); using rebuilt vocab")
 
     loaders = {}
     for sp in ("val", "test"):

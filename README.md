@@ -29,7 +29,7 @@ Structured Knowledge Hunter 采用"宏观到微观"的两层指针网络结构�
 ```
 KH/
 ├── configs/
-│   ├── main/                   # 论文主实验配置（rotowire_main.yaml）
+│   ├── main/                   # 主实验配置（rotowire_main.yaml / rotowire_paperfix.yaml）
 │   ├── ablation/v3/            # v3 七组消融（A1–A7）
 │   ├── embedding/              # 预训练初始化 / PCA / raw 维度扩展
 │   └── legacy/                 # 历史配置（仅供参考）
@@ -119,7 +119,7 @@ data/rebuild_rotowire_fg_ablation_all_present/
 ## 训练
 
 ```bash
-python scripts/train.py --config configs/main/rotowire_main.yaml
+python scripts/train.py --config configs/main/rotowire_paperfix.yaml
 ```
 
 训练过程中会在 `results/<output_dir>/` 下产出：
@@ -135,10 +135,10 @@ python scripts/train.py --config configs/main/rotowire_main.yaml
 
 ```bash
 # 1) 验证集上网格搜索
-python scripts/eval/tune_decode.py --split val
+python scripts/eval/tune_decode.py --split valid --ckpt results/paperfix_20261215/rotowire_paperfix__s42/checkpoints/best.pt
 
 # 2) 细搜 + 测试集最终评测
-python scripts/eval/eval_final.py --ckpt results/ablation_v3_20261125/plus_matching/checkpoints/best.pt
+python scripts/eval/eval_final.py --ckpt results/paperfix_20261215/rotowire_paperfix__s42/checkpoints/best.pt --out results/paperfix_20261215/rotowire_paperfix__s42/tables/final_eval.json
 ```
 
 ## 自检
@@ -147,12 +147,14 @@ python scripts/eval/eval_final.py --ckpt results/ablation_v3_20261125/plus_match
 python scripts/tests/test_model.py
 python scripts/tests/test_pretrained_vectors.py
 python scripts/tests/test_ablation_configs.py
+python scripts/tests/test_chain_configs.py
+python scripts/tests/test_unconstrained_path.py
 ```
 
 覆盖 mask 结构、Attention Fusion 数值、encoder 数值稳定性（NaN）、
 端到端前向/解码、多任务损失、constrained 约束、GT 分组对齐。
 
-后两个是预训练语义初始化专用：
+后四个是专用检查：
 
 - `test_pretrained_vectors.py` — 表面形式归一化、数值排除、PCA+白化尺度、
   缓存读写与四重失效校验、embedding 接线、端到端可训练性。
@@ -160,11 +162,17 @@ python scripts/tests/test_ablation_configs.py
   `pretrained` 行与 `entity_aware_lg1` 行逐项一致（唯一差异是
   `pretrained_emb`），且 `--table all` 仍只跑原来的 6 行。这类 bug 不会
   报错，只会安静地给出不可比的数字，所以用机器检查兜住。
+- `test_chain_configs.py` — **链式消融口径检查**：C1–C4（编码器链）必须与
+  v3 A1–A4 同为 `triple_only`，相邻两行只差一个组件，且任何启用层级
+  planner 的行都保留 `w_entity=1`。
+- `test_unconstrained_path.py` — **unconstrained 推理语义**：三元组必须在
+  全候选池上解码，不得调用实体分组/硬约束，实体上限与每实体 top-k 不得
+  影响三元组输出。
 
 ## 可选：预训练语义初始化
 
 论文 §IV-A 明确 embedding "from randomly initialized states"，默认配置
-（`configs/main/rotowire_main.yaml`）严格遵循这一点。
+（`configs/main/rotowire_main.yaml` 与 `configs/main/rotowire_paperfix.yaml`）严格遵循这一点。
 
 作为**扩展实验**，可以用预训练语言模型编码词表，作为 embedding 表的
 **初值**（表本身仍然参与训练，模型结构与运行时开销均不变）：
@@ -227,41 +235,36 @@ p = 0.0987）**未达 0.05 显著性**，且该量级与本项目已知的单 se
 注意：论文 §IV-A 规定随机初始化，因此该行**不是论文条件的复现**，
 仅作为扩展对照；原 Table V / VI 的 baseline 行保持不变。
 
-## 当前结果
+## 当前结果（修正后口径）
 
-在**自行抓取重建的大数据集**上（官方 train/valid/test 划分，
-train 5162 / valid 1125 / test 1119，vocab 1246），七组消融
-（A1–A7，见 [`ABLATION.md`](ABLATION.md) 与 `results/ablation_v3_20261125/`）：
+> 当前有效结果均为论文一致性修正后、train-only 词表（vocab 1233）、seed 42。
+> 旧构建配置/脚本与旧实验结果已清理，历史数值只在归档中保留。
 
-| ID | 配置 | planner 路径 | 测试 CS F1% |
+主实验：`configs/main/rotowire_paperfix.yaml` →
+`results/paperfix_20261215/rotowire_paperfix__s42/`。
+
+| split | 配置 | CS P% | CS R% | CS F1% | Entity F1% |
+|---|---|---:|---:|---:|---:|
+| valid | beam5, maxE=10, tpe=4 | 58.04 | 59.08 | **58.55** | 78.69 |
+| test  | beam5, maxE=10, tpe=4 | 57.08 | 57.96 | **57.52** | 77.78 |
+
+修正后链式消融（C1–C7，口径见 `docs/reports/CHAIN_ABLATION_EMBEDDING_20261215.md` §1）：
+`results/ablation/paperfix_chain_20261216/<配置>__s42/`。
+
+| 链 | 累计变化 | planner | test CS F1% |
 |---|---|---|---:|
-| A1 | Global（Plain Transformer） | `triple_only` | 54.97 |
-| A2 | Local + Global（L+G 直接相加） | `triple_only` | 54.58 |
-| A3 | + 1 LG Fusion | `triple_only` | 54.23 |
-| A4 | + 2 LG Fusion（仅 Triple） | `triple_only` | 54.95 |
-| A5 | + Entity State Only（无实体预测） | `entity_state_only` | 55.83 |
-| A6 | + Entity Prediction / Entity Loss | `entity_joint` | 55.78 |
-| A7 | + Matching Loss（完整 Hunter） | `entity_joint` | 54.41 |
+| C1 | 纯 Transformer 基线 | triple_only | 53.64 |
+| C2 | + 实体感知局部掩码 | triple_only | 53.47 |
+| C3 | + 1 层 LG 融合 | triple_only | 53.70 |
+| C4 | + 2 层 LG 融合 | triple_only | 53.57 |
+| C5 | + constrained planner + L_e | constrained | 57.00 |
+| C6 | + 匹配损失（完整模型） | constrained | 57.45 |
+| C7 | 改用 unconstrained 全局指针 | unconstrained | 54.84 |
 
-> 数据集说明：原始标签、官方顺序、重复样本全部保留，只跳过输入缺失的行
-> （train 70 行、valid 0 行、test 0 行）。详见
-> `data/rebuild_rotowire_fg_ablation_all_present/AUDIT.md`。
-
-> 早先基于**旧小数据集** `data/local`（把官方 valid 重划分，900/112/113，
-> vocab 1190）的解码修复结果已于 2026-12-04 随数据集一并归档删除。
-> 历史数值（修复解码后 CS F1 = 59.52）记录如下，仅作量级参照：
->
-> | | CS Precision | CS Recall | CS F1 | Entity F1 | Hierarchy F1 |
-> |---|---|---|---|---|---|
-> | 修复解码前 | 77.40 | 14.95 | 25.06 | 73.65 | 93.93 |
-> | **修复解码后** | **63.54** | **55.98** | **59.52** | 76.00 | 86.91 |
-
-论文 Table VI 最优配置（+ Entity Loss + Matching Loss）参考值为
-CS F1 = 57.25。解码逻辑的三处结构性缺陷及其修复过程详见
-[`DECODE_FIX.md`](DECODE_FIX.md)。
-
-> 注：本地数据集样本量约为论文的 1/5，绝对数值不能直接与论文表格对齐，
-> 此处仅作量级参照。
+> 以上均为单 seed；编码器组件的 ±0.2 pp 差异不可区分，层级路径约 +3.4 pp
+> 为方向性增益。论文 Table VI 参考值 57.25；测试明细见各 run 的
+> `tables/summary.json`。解码结构性缺陷及修复过程见
+> `docs/reproduction/PAPER_CONSISTENCY_AUDIT_20261215.md`。
 
 ## 引用
 

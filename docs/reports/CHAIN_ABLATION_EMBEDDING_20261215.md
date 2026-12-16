@@ -1,91 +1,42 @@
-# 链式消融 + 预训练 Embedding 初值结果（2026-12-15）
+# 修正后链式消融结果（2026-12-16）
 
 > 数据：`data/rebuild_rotowire_fg_ablation_all_present`（官方划分 5162/1125/1119）
 > 环境：`/home/pengzegao/anaconda3/envs/HW/bin/python`，GPU 0–3
 > 指标：CS = 预测三元组下标集合 vs GT content plan（micro 平均）
-> 本报告全部为 **seed 42 单 seed**，早停 patience=5（按验证集 CS F1，min_delta=0）
+> 本报告当前结果全部为 **seed 42 单 seed**，早停 patience=6（按验证集 CS F1，min_delta=0）；旧口径结果已于 2026-12-16 清理。
 
 ---
 
-## 1. 链式消融（逐层累加组件）
+## 1. 链式消融（修正后口径）
 
-配置：`configs/ablation/constrained_chain/c1_plain.yaml` … `c7_matching_loss.yaml`
-结果：`results/ablation/constrained_chain_20261215/<config>__s42/`
+### 重跑结果（`paperfix_chain_20261216`，seed 42，d_model=600）
 
-每行在前一行基础上**只加一个组件**：
+2026-12-16 按论文一致性修正后的代码重跑：结果 `results/ablation/paperfix_chain_20261216/<config>__s42/`（队列日志 `results/ablation/paperfix_chain_20261216_queue.log`，GPU 0–3、每卡 2 并发，C7 因 GPU3 有他人进程实际单跑）。口径统一为 `configs/main/rotowire_paperfix.yaml`：d_model=600、早停 patience=6；C1–C4 保持 v3 同口径 `triple_only`/`max_steps=40`（`max_entities=8, triples_per_entity=null` 对该路径不生效）；C5/C6 用层级预算 `max_entities=10, triples_per_entity=4`；C7 用全局预算 `max_steps=40`。七个 checkpoint 的 `vocab_itos` 均为 1233（仅 train 词表），与修正前 v2 的 1246 明确不同。
 
-| 链 | 累计组件 | best ep | val CS F1 | **test CS F1** | Δ | 曲线均值 |
-|---|---|---:|---:|---:|---:|---:|
-| C1 | 纯 Transformer 编码器基线 | 1 | 21.26 | **17.45** | — | 13.91 |
-| C2 | + 实体感知局部掩码 | 5 | 14.41 | **18.73** | +1.27 | 11.97 |
-| C3 | + 1 层 LG 融合 | 2 | 21.14 | **17.11** | −1.61 | 14.89 |
-| C4 | + 2 层 LG 融合 | 2 | 19.62 | **17.57** | +0.46 | 13.97 |
-| C5 | + constrained planner | 1 | 19.75 | **18.83** | +1.25 | 9.09 |
-| C6 | + 实体选择损失 $L_e$ | 2 | 53.15 | **57.11** | **+38.28** | 51.08 |
-| C7 | + 匹配损失 $L_m$（完整模型） | 1 | 52.94 | **53.60** | −3.51 | 51.25 |
+| 链 | 配置 | mode | $w_e$/$w_m$ | best ep | val CS F1 | **test CS F1** | Δ | Entity F1 | hier F1 |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 纯 | `c1_plain` | triple_only | 0/0 | 15 | 52.86 | **53.64** | — | 71.87 | 100.00 |
+| + | `c2_entity_aware` | triple_only | 0/0 | 16 | 53.43 | **53.47** | -0.17 | 70.74 | 100.00 |
+| + | `c3_lg1` | triple_only | 0/0 | 12 | 54.44 | **53.70** | +0.23 | 71.64 | 100.00 |
+| + | `c4_lg2` | triple_only | 0/0 | 13 | 54.65 | **53.57** | -0.13 | 71.39 | 100.00 |
+| + | `c5_constrained_entity_loss` | constrained | 1/0 | 10 | 57.09 | **57.00** | +3.44 | 77.08 | 100.00 |
+| + | `c6_matching_loss` | constrained | 1/1 | 10 | 57.75 | **57.45** | +0.45 | 77.89 | 100.00 |
+| 改 | `c7_unconstrained` | unconstrained | 1/1 | 7 | 53.33 | **54.84** | -2.62 | 76.87 | 76.42 |
 
-（各配置 epoch 数：C1 6、C2 10、C3 7、C4 7、C5 6、C6 7、C7 6，均因早停而提前结束。）
+每行 test 预测数均为 44760、GT 44084（C1–C4 固定 40 步 ×1119；C5/C6 为 10×4×1119），故行间差异不是长度差异。val 曲线均值±sd：C1 49.46±3.00，C2 50.78±1.91，C3 51.57±2.04，C4 51.96±2.05，C5 55.31±2.59，C6 55.61±2.50，C7 49.65±2.80。
 
-### 解读
+与已清理的修正前 v2（patience=5、旧预算 8×5）历史记录对照：C1–C4 test 53.47–53.70（v2：53.27–55.21），编码器链仍在 ±0.2 pp 内打平，方向与旧结论一致（实体感知 −0.17、LG1 +0.23、LG2 −0.13）；但 C5/C6 从 ~53.7 跃升到 57.00/57.45（+3.2/+3.8），且 best epoch 从 v2 的 1 后移至 10、val 曲线均值高出约 4.5 pp —— 这是本次修正（实体无放回、组内自回归、Eq.11 状态只注入一次、[HOL] 排除、train-only 词表 + 新解码预算）共同作用的层级路径增益，与主模型同口径对照一致：C6 即完整模型，test 57.45（P 57.02/R 57.89），与单独重调预算的 paperfix 主运行 57.52 仅差 0.07（训练用预算 8×5、评估用 10×4 时为 57.33）。C7 在 40 步预算下 test 54.84、hier 76.42，仍低于 C6 的 −2.62；其 Entity F1 76.87 高于 C1–C4，说明差距在三元组全局指针而非实体分支。$L_m$ 边际仍小（C5→C6 +0.45，val 曲线均值 +0.30），单 seed 下不可定论。
 
-- **$L_e$ 是唯一起决定作用的组件**（+38.28 pp），实体 F1 同步从 24.6 升到 75.4。没有实体指针监督，constrained planner 的实体预测基本未训练，会门控掉绝大多数三元组候选。
-- 编码器侧组件（实体感知掩码、LG 融合层）每层仅 ±1~2 pp，处于单 seed 噪声带内，**无法判定方向**。C3 为负、C4 回正，本身就是噪声的表现。
-- C7 比 C6 低 3.51 pp，但两者验证曲线几乎重合（C6：51.91→53.15→50.42…；C7：52.94→51.53→50.67…），差异来自 best-epoch 的随机尖峰，**不能据此认为 $L_m$ 有害**。
-- C2 的 val F1 仅 14.41 但 test 为 18.73，说明验证集单点选模型本身也不可靠。
+结论更新：编码器组件（entity-aware、LG 层数）依旧不可区分；修正后层级 constrained 路径相对 triple_only 的增益约 +3.4~+3.9 pp（C4→C5/C6），不再是旧链“与 triple_only 打平”的结论。正式定论仍需多 seed；C7 若要公平比较需在验证集上另定全局预算。
 
 ---
 
-## 2. 预训练 Embedding 初值
+> 2026-12-16 清理：旧链 `constrained_chain_20261215`、`_v2`、`_d256` 与旧 embedding 结果已从 `results/` 移除；本节仅保留修正后重跑结果。
 
-配置：`configs/embedding/{mpnet_pca,mpnet_raw,qwen3_pretrained,qwen3_raw}_a7.yaml`
-结果：`results/embedding_20261215/<config>__s42/`
+## 2. 历史扩展实验（已清理）
 
-这四个配置都是 `entity_joint` 规划器 + 完整损失（$w_e=w_m=1$），唯一差异是 embedding 表初值来源（表本身仍参与训练，模型结构不变）：
+> 预训练 embedding 初值、LOO 对照与旧链式结果均在 2026-12-16 清理时移出 `results/`；此处不再保留已失效的指标表。若需恢复，请从历史归档读取。
 
-| 配置 | 预训练模型 | 投影 | d_model | best ep | val CS F1 | **test CS F1** | Entity F1 | 曲线均值 |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| `mpnet_pca` | all-mpnet-base-v2 | PCA | 600 | 8 | 53.77 | **55.81** | 78.12 | 51.01 |
-| `mpnet_raw` | all-mpnet-base-v2 | raw | 768 | 7 | 54.28 | **54.48** | 77.47 | 51.02 |
-| `qwen3_pca` | Qwen3-Embedding-0.6B | PCA | 600 | 1 | 51.08 | **54.30** | 77.20 | 49.16 |
-| `qwen3_raw` | Qwen3-Embedding-0.6B | raw | 1024 | 7 | 54.05 | **54.20** | 77.36 | 51.46 |
+## 3. 结论
 
-### 解读
-
-- 四个变体 test CS F1 落在 54.20–55.81，全部处于主实验多 seed 的噪声带（53.71 ± 0.86）之内。**目前没有证据表明预训练 embedding 初值带来显著提升。**
-- 最优 epoch（7–8，qwen3_pca 除外）比主实验的 1–2 晚，这几个 run 的过拟合出现得较晚；但 qwen3_pca 仍在 ep1 达峰。
-- 注意：此处是 `entity_joint` 路径，与主实验/链式消融的 `constrained` 路径不同，横向比较应以同路径基线为准。
-
----
-
-## 3. 与 leave-one-out 消融的对照
-
-LOO 见 `MAIN_MULTISEED_ABLATION_20261214.md` §3。同一组件的两种测法：
-
-| 组件 | LOO：去掉它 | 链式：加上它 | 一致性 |
-|---|---|---|---|
-| entity-aware 掩码 | +1.24 | +1.27 | 符号相反 |
-| LG 融合层 | −0.11 / −0.88 | −1.61 / +0.46 | 均在 ±2 内，方向不稳 |
-| constrained planner | −0.90 | +1.25 | 符号相反 |
-| 实体损失 $L_e$ | **−17.18** | **+38.28** | 方向一致，量级不同 |
-| 匹配损失 $L_m$ | −1.97 | −3.51 | 符号相反 |
-
-差异来源：
-
-1. **$L_e$ 的 −17 与 +38 不可直接比较**：LOO 的 `no_entity_loss` 保留 $w_m=1$，而链式 C5 是 $w_e=0$ 且 $w_m=0$。$L_m$ 也可能间接监督实体指针，故 LOO 跌幅约为链式的一半。要分离需补一个 `constrained + w_e=0 + w_m=0 + n_fusion=1` 的 run。
-2. **链式是累积的，LOO 是单点的**：前者叠加组件间交互，后者衡量在完整模型上的边际贡献，二者回答不同问题。
-3. **选择效应压过小效应**：单 seed、最优 epoch 在 1–8 间随机跳动，seed 间标准差 0.86，±1~2 pp 的差全部不可区分。
-4. **早停不改变选点**：checkpoint 仍按"验证集最优"选，早停只截掉尾部。
-5. **基线不完全相同**：LOO 基线 `n_fusion=1`，链式 C7 为 `n_fusion=2`，二者相差 1.36，已在噪声内。
-
----
-
-## 4. 结论与下一步
-
-有强证据的结论只有一条：**实体指针的监督（$L_e$）是 constrained 路径能工作的前提**，两套实验都支持。其余组件（融合层数、entity-aware、constrained 约束、$L_m$、预训练 embedding）目前都无法从单 seed 数据读出可靠符号。
-
-建议：
-
-1. 对 C5/C6/C7、LOO 的 `no_matching_loss`、以及四个 embedding 配置各补 3–4 个 seed。
-2. 统一在固定 epoch（如前 5 个 epoch 的曲线）上比较，绕开 max-selection。
-3. 补 `constrained + w_e=0 + w_m=0 + n_fusion=1`，分离 $L_e$ 与 $L_m$ 的交互。
-4. 过拟合仍是根本问题（最优 epoch 普遍在 1–8）：试更小 `d_model`、加大 dropout / weight decay。
+当前修正后单 seed 结果中，可确认的方向性结论是：实体指针监督（$L_e$）与层级 constrained 解码路径是有效的必要条件，C5/C6 相对 triple_only 高约 +3.4~3.9 pp；编码器组件（entity-aware、LG 层数）和 $L_m$ 的差异仍在 ±0.5 pp 内，不能定论。所有结果均为单 seed，按实验规范不得直接表述为统计显著。旧链、旧 embedding 初值与旧 OOV/LOO 结果已移出 `results/`，如需引用须重新按修正口径运行。

@@ -1,0 +1,39 @@
+# C6 = C5 + 匹配损失（w_matching=1.0），仍为 constrained（完整模型）。
+# 口径统一（2026-12-16 修正后链）: 与 configs/main/rotowire_paperfix.yaml 一致
+#   d_model=600, 2层2头, dropout=0.2, lr=1e-4, epochs=30, batch=8, beam=5,
+#   seed=42, early_stop_patience=6（按验证集 CS F1）; 代码为论文一致性修正后版本
+#   （local/global 与 entity/triple 解码器解绑、仅 train 词表、实体无放回、
+#    组内自回归发射、Eq.11 状态只注入一次、[HOL] 不作三元组候选）。
+#   层级解码预算取验证集重搜最优 max_entities=10, triples_per_entity=4
+#   （置信度/熵停止已验证无效并移除，纯预算解码）。
+data_root: data/rebuild_rotowire_fg_ablation_all_present
+train_split: train
+val_split: valid
+test_split: test
+d_model: 600
+n_layers: 2
+n_heads: 2
+dropout: 0.2
+n_fusion: 2
+entity_aware: true
+fusion_mode: parallel
+planner_mode: constrained
+max_steps: 128
+epochs: 30
+batch_size: 8
+lr: 0.0001
+weight_decay: 0.01
+grad_clip: 1.0
+beam_size: 5
+warmup_steps: 200
+seed: 42
+w_triple: 1.0
+w_entity: 1.0
+w_matching: 1.0
+output_dir: results/ablation/paperfix_chain_20261216/c6_matching_loss__s42
+n_value_buckets: 32
+eval_every: 1
+max_entities: 10
+triples_per_entity: 4
+early_stop_patience: 6
+_note: 'paperfix chain C6/7: + matching loss (constrained)'

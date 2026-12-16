@@ -35,6 +35,8 @@ from __future__ import annotations
 import math
 from typing import Optional
 
+import copy
+
 import torch
 import torch.nn as nn
 
@@ -173,7 +175,11 @@ class LocalGlobalEncoder(nn.Module):
             norm_first=False,
         )
         self.local_encoder = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
-        self.global_encoder = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
+        # deepcopy: the paper's local/global encoders are separate modules.
+        # Sharing one ``encoder_layer`` template (the old code) silently tied
+        # their weights, halving encoder capacity.
+        self.global_encoder = nn.TransformerEncoder(
+            copy.deepcopy(encoder_layer), num_layers=n_layers)
 
         if fusion_mode == "parallel":
             # N 个独立融合头，各自对 (L, G) 做门控

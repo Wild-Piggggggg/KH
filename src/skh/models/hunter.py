@@ -134,6 +134,7 @@ class StructuredKnowledgeHunter(nn.Module):
         )
         # 把三元组所属实体 id 注入 planner（constrained 模式需要）
         self.planner._triple_entity_ids = batch.triple_entity_ids
+        self.planner._hol_positions = batch.hol_positions
 
         gt_ent = batch.gt_entities if with_targets and self.planner.mode != "entity_state_only" else None
         gt_tri = batch.gt_triples if with_targets else None
@@ -178,6 +179,7 @@ class StructuredKnowledgeHunter(nn.Module):
             batch.triple_pad_mask,
         )
         self.planner._triple_entity_ids = batch.triple_entity_ids
+        self.planner._hol_positions = batch.hol_positions
 
         if self.planner.mode == "triple_only":
             tri_idx = self.planner.decode_triple_only(

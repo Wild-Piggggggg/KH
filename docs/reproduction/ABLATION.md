@@ -1,3 +1,5 @@
+> 历史记录：对应结果与代码已按 2026-12-16 修正口径清理，数值仅供背景参照，不再作为当前结论入口。
+
 > 历史说明：当前消融定义已更新为 v3（L+G 直接相加、A5 仅实体状态且不预测实体）。完整现行方案和历史目录对应见 [EQ11_ABLATION.md](EQ11_ABLATION.md)。下文保留原实验背景，不作为新七组配置或新成绩。
 
 > 更新：用户已澄清 Only Triple 不应走实体选择路径。下面是首轮诊断实验的历史记录；正确路径和重跑安排见 [TRIPLE_ONLY_FIX.md](TRIPLE_ONLY_FIX.md)。首轮四组 triple-loss-only 结果不用于 Table V / VI Only Triple。

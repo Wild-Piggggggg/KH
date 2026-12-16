@@ -40,15 +40,19 @@
 
     因此两种模式都实现：
       - ``constrained``（默认）：三元组指针按当前实体 mask 限制，只能从
-        该实体所属三元组中选。保证层级一致，训练更稳定。
+        该实体所属三元组中选。保证层级一致，训练更稳定。推理见
+        ``greedy_decode`` / ``beam_decode`` 的实体分组分支（``_emit_entity_triples``）。
       - ``unconstrained``：三元组在全池选，Eq.14 的匹配损失真正起作用，
-        惩罚"选出的三元组不属于当前选中实体"。
+        惩罚"选出的三元组不属于当前选中实体"。训练与推理（``_decode_global_triples``
+        + Eq.11 实体状态注入）都不按实体分组，实体只是辅助预测。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
+
+import copy
 
 import torch
 import torch.nn as nn
@@ -94,6 +98,8 @@ class PlannerOutput:
     triple_indices: Optional[torch.Tensor] = None    # [B, T_k]
 
 
+
+
 class HierarchicalKnowledgePlanner(nn.Module):
     """Hierarchical Knowledge Planner (§IV-C)。
 
@@ -136,7 +142,8 @@ class HierarchicalKnowledgePlanner(nn.Module):
 
         # 两个独立的 TransformerDecoder（论文 §IV-C 的 entity/topic pointer）
         self.entity_decoder = nn.TransformerDecoder(decoder_layer, num_layers=n_layers)
-        self.triple_decoder = nn.TransformerDecoder(decoder_layer, num_layers=n_layers)
+        # deepcopy: separate weights, not a tied template (same bug as encoder)
+        self.triple_decoder = nn.TransformerDecoder(copy.deepcopy(decoder_layer), num_layers=n_layers)
 
         # 两个独立的 pointer 打分器
         self.entity_scorer = PointerScorer(d_model)
@@ -258,20 +265,25 @@ class HierarchicalKnowledgePlanner(nn.Module):
         )
 
         # ---- 三元组分支 ----
+        # Eq.11 injects the finished entity state ONCE as the triple-decoder
+        # initial state. The old code re-added it every step, so its magnitude
+        # grew linearly with t and drowned the triple decoder state.
         s_k = self.triple_init.expand(bsz, -1, -1)          # [B, 1, d]
+        s_e_final = s_e
+        if s_e_final is not None and s_e_final.shape[1] > 0:
+            s_k = s_k + self.entity_to_triple(s_e_final[:, -1:])
+
         tri_logprobs: List[torch.Tensor] = []
         tri_indices: List[torch.Tensor] = []
 
         n_tri_steps = int(gt_triples.shape[1]) if gt_triples is not None else 0
-        # 实体分支的最后状态（供 Eq.11 的 ⊕ 使用）
-        s_e_final = s_e
 
         for t in range(n_tri_steps):
-            # Eq.11：s^k_t 与 s^e 状态耦合
-            s_k = s_k + self.entity_to_triple(s_e_final[:, -1:])   # [B, 1, d]
 
             scores = self.triple_scorer(h, s_k[:, 0])              # [B, T]
-            scores = scores.masked_fill(triple_pad_mask, float("-inf"))
+            _cm = self.triple_candidate_mask(triple_pad_mask, hol_positions, entity_pad_mask)
+            self._candidate_mask = _cm
+            scores = scores.masked_fill(_cm, float("-inf"))
 
             if self.mode == "constrained" and gt_entities is not None:
                 # 与推理（_emit_entity_triples）对齐：三元组只能从**实体分支
@@ -338,10 +350,10 @@ class HierarchicalKnowledgePlanner(nn.Module):
             triple_pad_mask, hol_positions, entity_pad_mask)
         bsz = h.shape[0]
         s_k = self.triple_init.expand(bsz, -1, -1)
+        if entity_state is not None:
+            s_k = s_k + self.entity_to_triple(entity_state)
         probabilities, predictions = [], []
         for t in range(gt_triples.shape[1] if gt_triples is not None else 0):
-            if entity_state is not None:
-                s_k = s_k + self.entity_to_triple(entity_state)
             scores = self.triple_scorer(h, s_k[:, 0]).masked_fill(candidate_mask, -float("inf"))
             lp = torch.log_softmax(scores, dim=-1)
             probabilities.append(lp)
@@ -397,9 +409,9 @@ class HierarchicalKnowledgePlanner(nn.Module):
         taken = candidate_mask[:, None].expand(bsz, beam, width).clone()
         sequences = torch.empty(bsz, beam, 0, dtype=torch.long, device=h.device)
         batch_index = torch.arange(bsz, device=h.device)[:, None]
+        if projected_entity is not None:
+            states = states + projected_entity
         for step in range(steps):
-            if projected_entity is not None:
-                states = states + projected_entity
             flat_states = states.reshape(bsz * beam, 1, dim)
             logits = self.triple_scorer(memory, flat_states[:, 0]).reshape(bsz, beam, width)
             logits = logits.masked_fill(taken, -float("inf"))
@@ -589,9 +601,12 @@ class HierarchicalKnowledgePlanner(nn.Module):
             torch.arange(triple_entity_ids.shape[0], device=scores.device), safe_tgt]
         owner = torch.where(valid, owner, torch.full_like(owner, -1))
 
-        # 已选实体集合（含 padding 的 -1，不影响比较）
-        selected = selected_entities.unsqueeze(-1)            # [B, S, 1]
-        allowed = (triple_entity_ids.unsqueeze(1) == selected).any(1)   # [B, T]
+        # GT triples are grouped by owner, and grouped inference emits one
+        # owner's triples at a time, so step t may only score triples whose
+        # owner is the current GT owner. (The old cumulative-union mask let
+        # step t score every previously selected entity, which never happens
+        # at inference.) ``selected_entities`` is kept for signature compat.
+        allowed = triple_entity_ids == owner.unsqueeze(1)     # [B, T]
         # 一个实体都没选中的样本不退化为全 -inf
         allowed = allowed | ~allowed.any(dim=1, keepdim=True)
         # 保证 GT 目标始终可选，否则交叉熵会变成 +inf（teacher forcing 下限）
@@ -616,8 +631,9 @@ class HierarchicalKnowledgePlanner(nn.Module):
         dead = torch.isinf(scores).all(dim=-1)                 # [B]
         if not bool(dead.any()):
             return scores
+        _cm = getattr(self, "_candidate_mask", None)
         fallback = self.triple_scorer(h, s_k[:, 0]).masked_fill(
-            triple_pad_mask, float("-inf")
+            _cm if _cm is not None else triple_pad_mask, float("-inf")
         )
         return torch.where(dead.unsqueeze(1), fallback, scores)
 
@@ -651,8 +667,14 @@ class HierarchicalKnowledgePlanner(nn.Module):
             teid = teid_all[b]
             valid = valid_all[b].nonzero(as_tuple=False).flatten().tolist()
             # 实体 id -> 三元组位置列表（保持原始顺序）
+            hol_set = set()
+            hp = getattr(self, "_hol_positions", None)
+            if hp is not None:
+                hol_set = set(int(x) for x in hp[b].tolist())
             by_entity: dict = {}
             for pos in valid:
+                if pos in hol_set:
+                    continue  # [HOL] markers are encoder inputs, never triple candidates
                 by_entity.setdefault(int(teid[pos]), []).append(pos)
             sample_blocks: List[List[int]] = []
             for e in entity_ids[b].tolist():
@@ -693,29 +715,38 @@ class HierarchicalKnowledgePlanner(nn.Module):
         ent_lp: List[torch.Tensor] = []
         done = torch.zeros(bsz, dtype=torch.bool, device=device)
 
+        taken = entity_pad.clone()
         for step in range(max_e):
             scores = self.entity_scorer(entity_repr, s_e[:, 0])
-            scores = scores.masked_fill(entity_pad, float("-inf"))
+            scores = scores.masked_fill(taken, float("-inf"))
             lp = torch.log_softmax(scores, dim=-1)
             nxt = scores.argmax(dim=-1)                       # [B]
+            active = ~taken.all(-1)
+            nxt = torch.where(active, nxt, torch.zeros_like(nxt))
             prob = lp.exp().gather(1, nxt.unsqueeze(1)).squeeze(1)
+            prob = torch.where(active, prob, torch.zeros_like(prob))
 
-            ent_idx.append(nxt)
+            stop_cand = torch.zeros(bsz, dtype=torch.bool, device=device)
+            if self.entity_stop_threshold is not None:
+                stop_cand = stop_cand | (prob < self.entity_stop_threshold)
+            if score_budget is not None:
+                stop_cand = stop_cand | (prob < score_budget)
+            eligible = active & (~stop_cand) & (~done)
+
+            ent_idx.append(torch.where(eligible, nxt, torch.full_like(nxt, -1)))
             ent_lp.append(lp.gather(1, nxt.unsqueeze(1)).squeeze(1))
 
             picked = entity_repr[torch.arange(bsz, device=device), nxt]   # [B, d]
-            s_e = self.entity_decoder(
+            picked = picked * eligible.unsqueeze(-1).float()
+            updated = self.entity_decoder(
                 s_e, entity_repr, memory_key_padding_mask=entity_pad
             )
-            s_e = s_e + picked.unsqueeze(1)
+            s_e = torch.where(eligible[:, None, None], updated + picked.unsqueeze(1), s_e)
+            scattered = taken.scatter(1, nxt.unsqueeze(1), True)
+            taken = torch.where(eligible.unsqueeze(1), scattered, taken)
 
-            # ---- 停止判据 ----
             is_pad = entity_pad.gather(1, nxt.unsqueeze(1)).squeeze(1)
-            stop = is_pad.clone()
-            if self.entity_stop_threshold is not None:
-                stop = stop | (prob < self.entity_stop_threshold)
-            if score_budget is not None:
-                stop = stop | (prob < score_budget)
+            stop = is_pad.clone() | (~active) | stop_cand
             if stop_on_pad:
                 stop = stop | is_pad
             done = done | stop
@@ -767,6 +798,31 @@ class HierarchicalKnowledgePlanner(nn.Module):
         device = h.device
         entity_repr, entity_pad = self.build_entity_pool(h, hol_positions, entity_pad_mask)
 
+        if self.mode == "unconstrained":
+            # unconstrained：实体只做辅助预测，三元组在全候选池上逐步指针解码，
+            # 实体状态经 Eq.11 注入（与训练 forward 的 unconstrained 分支一致）。
+            # 不按实体分组，也不做每实体 top-k。
+            # 实体状态取自**不截断**的完整实体序列，因此 max_entities /
+            # triples_per_entity 只影响实体诊断输出，不影响三元组。
+            n_ent = entity_repr.shape[1]
+            state_steps = min(n_ent, self.max_steps)
+            _, _, s_e = self._decode_entity_sequence(
+                entity_repr, entity_pad, state_steps,
+                stop_on_pad=stop_on_pad, score_budget=entity_budget,
+            )
+            max_e = max_entity_steps if max_entity_steps is not None else state_steps
+            if max_entities is not None:
+                max_e = min(max_e, max_entities)
+            ent_indices, ent_logprobs, _ = self._decode_entity_sequence(
+                entity_repr, entity_pad, max_e,
+                stop_on_pad=stop_on_pad, score_budget=entity_budget,
+            )
+            tri_idx = self._decode_global_triples(
+                h, hol_positions, entity_pad_mask, triple_pad_mask,
+                beam_size=1, max_steps=max_triple_steps, entity_state=s_e,
+            )
+            return ent_indices, tri_idx, ent_logprobs, None
+
         n_ent = entity_repr.shape[1]
         max_e = max_entity_steps if max_entity_steps is not None else min(n_ent, self.max_steps)
         if max_entities is not None:
@@ -777,7 +833,7 @@ class HierarchicalKnowledgePlanner(nn.Module):
             stop_on_pad=stop_on_pad, score_budget=entity_budget,
         )
 
-        # ---- 三元组分支：按实体分组产出 ----
+        # ---- 三元组分支：按实体分组产出（constrained）----
         tri_idx, tri_lp = self._emit_entity_triples(
             h=h,
             s_e=s_e,
@@ -799,9 +855,9 @@ class HierarchicalKnowledgePlanner(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """对每个选中实体，产出其名下三元组的解码序列（按分数降序）。
 
-        constrained 模式下三元组只能在所属实体的范围内选（天然满足，因为
-        我们就是按实体分组取出的）；unconstrained 模式下同样按实体分组
-        取出，但分数在全候选池内计算。
+        只用于 constrained 路径：三元组在所属实体的范围内选（天然满足，
+        因为我们就是按实体分组取出的）。unconstrained 走
+        ``_decode_global_triples``，不按实体分组。
 
         Args:
             triples_per_entity: 每个实体最多保留多少个三元组（None = 全取）。
@@ -839,29 +895,26 @@ class HierarchicalKnowledgePlanner(nn.Module):
                 if not bk:
                     continue
                 pos = torch.tensor(bk, dtype=torch.long, device=device)
-                cand = h[b, pos, :].unsqueeze(0)              # [1, n, d]
-                s_state = s_k[0:1, 0]                        # [1, d]
-                scores = self.triple_scorer(cand, s_state).squeeze(0)   # [n]
-                lp = torch.log_softmax(scores, dim=-1)
-                order = torch.argsort(scores, descending=True)
-                sel = pos[order]
-                sel_lp = lp[order]
-                # 每个实体只保留 top-k
-                if triples_per_entity is not None:
-                    k = min(triples_per_entity, sel.shape[0])
-                    sel = sel[:k]
-                    sel_lp = sel_lp[:k]
-                idx_row.extend(sel.tolist())
-                lp_row.extend(sel_lp.tolist())
-                total += int(sel.numel())
-                # 状态更新：用该实体最高分三元组注入
-                if int(sel.numel()) > 0:
-                    best = h[b, sel[0], :].reshape(1, 1, -1)     # [1,1,d]
+                cand = h[b, pos, :]                       # [n, d]
+                remain = list(range(len(bk)))
+                k = len(bk) if triples_per_entity is None else min(int(triples_per_entity), len(bk))
+                for _pick in range(k):
+                    if not remain:
+                        break
+                    cand_rem = cand[remain].unsqueeze(0)
+                    scores = self.triple_scorer(cand_rem, s_k[0:1, 0]).squeeze(0)
+                    lp = torch.log_softmax(scores, dim=-1)
+                    j = int(torch.argmax(scores).item())
+                    sel_pos = int(pos[remain[j]].item())
+                    idx_row.append(sel_pos)
+                    lp_row.append(float(lp[j].item()))
+                    total += 1
+                    remain.pop(j)
+                    picked = h[b, sel_pos, :].reshape(1, 1, -1)
                     s_k = self.triple_decoder(
                         s_k, h[b:b + 1],
                         memory_key_padding_mask=triple_pad_mask[b:b + 1],
-                    )
-                    s_k = s_k + best
+                    ) + picked
                 if max_triple_steps is not None and total >= max_triple_steps:
                     break
             if max_triple_steps is not None:
@@ -913,6 +966,22 @@ class HierarchicalKnowledgePlanner(nn.Module):
         bsz = h.shape[0]
         device = h.device
 
+        if self.mode == "unconstrained":
+            # unconstrained：实体序列只做辅助预测（与 greedy 相同的停止判据），
+            # beam 作用在全局三元组指针上，实体状态经 Eq.11 注入，不做实体分组约束。
+            # 实体状态与 greedy 一样取自不截断的完整实体序列。
+            entity_repr, entity_pad = self.build_entity_pool(h, hol_positions, entity_pad_mask)
+            _, _, s_e = self._decode_entity_sequence(
+                entity_repr, entity_pad, min(entity_repr.shape[1], self.max_steps),
+                stop_on_pad=True, score_budget=entity_budget,
+            )
+            tri = self._decode_global_triples(
+                h, hol_positions, entity_pad_mask, triple_pad_mask,
+                beam_size=beam_size, max_steps=max_steps, entity_state=s_e,
+            )
+            # _decode_global_triples 只返回序列；总对数概率由调用方重新计算。
+            return tri, torch.zeros(bsz, device=device)
+
         # 实体序列：贪心确定（与 beam 共享同一套实体候选与停止判据）
         ent_indices, _, _, _ = self.greedy_decode(
             h, hol_positions, entity_pad_mask, triple_pad_mask,
@@ -943,6 +1012,11 @@ class HierarchicalKnowledgePlanner(nn.Module):
         ent_step_repr = entity_repr[b_idx, ent_indices]                      # [B, n_ent, d]
 
         s_k = self.triple_init.expand(bsz, beam_size, -1, -1)                # [B,beam,1,d]
+        _er, _ep = self.build_entity_pool(h, hol_positions, entity_pad_mask)
+        _ent_idx_tmp, _, _s_e_tmp = self._decode_entity_sequence(
+            _er, _ep, max_e=(max_entities if max_entities is not None else _er.shape[1]),
+            stop_on_pad=True, score_budget=entity_budget)
+        s_k = s_k + self.entity_to_triple(_s_e_tmp)[:, None].expand(-1, beam_size, -1, -1)
         scores_total = torch.full((bsz, beam_size), float("-inf"), device=device)
         scores_total[:, 0] = 0.0
         seqs = torch.zeros(bsz, beam_size, 0, dtype=torch.long, device=device)
@@ -952,6 +1026,8 @@ class HierarchicalKnowledgePlanner(nn.Module):
         taken_in_group = torch.zeros(bsz, beam_size, dtype=torch.long, device=device)
         # 每个 beam 已取过的三元组位置（避免重复）
         taken_mask = torch.zeros(bsz, beam_size, h.shape[1], dtype=torch.bool, device=device)
+        _holmask = self.triple_candidate_mask(triple_pad_mask, hol_positions, entity_pad_mask) & ~triple_pad_mask
+        taken_mask = taken_mask | _holmask.unsqueeze(1)
 
         # 每个分组最多取多少个三元组（None = 该分组的全部三元组）
         if triples_per_entity is None:
